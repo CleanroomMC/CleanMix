@@ -75,4 +75,33 @@ public interface ICleanMixinService {
         return UnaryOperator.identity();
     }
 
+    /**
+     * Get the header of a class after the transformers that run before Mixin,
+     * so ClassInfo can skip reading it as bytecode. Called once per class
+     * ClassInfo looks up by name. The header carries no declared members,
+     * those are requested through {@link #getClassMembers(String)} on demand.
+     * See {@link ClassMetadata} for classes Mixin has already changed.
+     *
+     * @param name binary name of the class, with slashes
+     * @return the header, or null when the service doesn't know it and the
+     *      class should be read as bytecode
+     */
+    default ClassMetadata getClassMetadata(String name) {
+        return null;
+    }
+
+    /**
+     * Get the declared fields and methods of a class whose header came from
+     * {@link #getClassMetadata(String)}. Called on demand the first time
+     * ClassInfo needs declared members for that class, so services only pay
+     * for member lists on classes whose members are actually queried.
+     *
+     * @param name binary name of the class, with slashes
+     * @return the declared members, or null when the service doesn't know
+     *      them and the class should be read as bytecode
+     */
+    default ClassMembers getClassMembers(String name) {
+        return null;
+    }
+
 }

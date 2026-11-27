@@ -26,8 +26,10 @@ package org.spongepowered.asm.mixin.transformer;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Modifier;
+import java.util.AbstractList;
 import java.util.AbstractSet;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -64,6 +66,8 @@ import org.spongepowered.asm.mixin.gen.Invoker;
 import org.spongepowered.asm.mixin.transformer.ClassInfo.Member.Type;
 import org.spongepowered.asm.mixin.transformer.MixinInfo.MixinClassNode;
 import org.spongepowered.asm.service.MixinService;
+import org.spongepowered.asm.service.clean.ClassMembers;
+import org.spongepowered.asm.service.clean.ClassMetadata;
 import org.spongepowered.asm.service.clean.ICleanMixinService;
 import org.spongepowered.asm.service.clean.InternSource;
 import org.spongepowered.asm.util.Annotations;
@@ -355,6 +359,16 @@ public final class ClassInfo {
             this.setFlag(Member.INJECTED, injected);
         }
 
+        /**
+         * Takes the name and descriptor as they are, already interned by
+         * {@link Members}
+         */
+        Member(int flags, String name, String desc) {
+            this.memberName = name;
+            this.memberDesc = desc;
+            this.flags = flags;
+        }
+
         public String getOriginalName() {
             return this.memberName;
         }
@@ -433,8 +447,12 @@ public final class ClassInfo {
         }
             
         public boolean matchesFlags(int flags) {
-            return (((~this.flags | (flags & ClassInfo.INCLUDE_PRIVATE)) & ClassInfo.INCLUDE_PRIVATE) != 0
-                 && ((~this.flags | (flags & ClassInfo.INCLUDE_STATIC)) & ClassInfo.INCLUDE_STATIC) != 0);
+            return Member.matchesFlags(this.flags, flags);
+        }
+
+        static boolean matchesFlags(int access, int flags) {
+            return (((~access | (flags & ClassInfo.INCLUDE_PRIVATE)) & ClassInfo.INCLUDE_PRIVATE) != 0
+                 && ((~access | (flags & ClassInfo.INCLUDE_STATIC)) & ClassInfo.INCLUDE_STATIC) != 0);
         }
 
         // Abstract because this has to be static in order to contain the enum
@@ -508,7 +526,7 @@ public final class ClassInfo {
 
         public Method(Member member) {
             super(member);
-            this.frames = member instanceof Method ? ((Method)member).mutableFrames() : null;
+            this.frames = member instanceof Method ? ((Method)member).framesForCopy() : null;
         }
 
         public Method(MethodNode method) {
@@ -518,7 +536,7 @@ public final class ClassInfo {
         @SuppressWarnings("unchecked")
         public Method(MethodNode method, boolean injected) {
             super(method.name, method.desc, method.access, injected);
-            this.frames = this.gatherFrames(method);
+            this.frames = ClassInfo.gatherFrames(method);
             this.setUnique(Annotations.getVisible(method, Unique.class) != null);
             this.setFlag(Member.ACCESSOR, Annotations.getSingleVisible(method, Accessor.class, Invoker.class) != null);
             boolean decoratedFinal = Annotations.getVisible(method, Final.class) != null;
@@ -541,26 +559,9 @@ public final class ClassInfo {
             this.frames = null;
         }
 
-        private List<FrameData> gatherFrames(MethodNode method) {
-            int count = 0;
-            for (AbstractInsnNode insn : method.instructions) {
-                if (insn instanceof FrameNode) {
-                    count++;
-                }
-            }
-            if (count == 0) {
-                return ClassInfo.EMPTY_FRAMES;
-            }
-            List<FrameData> frames = new ArrayList<FrameData>(count);
-            int firstNonArgLocal = Bytecode.getFirstNonArgLocalIndex(method);
-            int index = 0;
-            for (AbstractInsnNode insn : method.instructions) {
-                if (insn instanceof FrameNode) {
-                    frames.add(new FrameData(index, (FrameNode)insn, firstNonArgLocal));
-                }
-                index++;
-            }
-            return frames;
+        Method(int access, String name, String desc, List<FrameData> frames) {
+            super(access, name, desc);
+            this.frames = frames;
         }
 
         public List<FrameData> getFrames() {
@@ -568,12 +569,25 @@ public final class ClassInfo {
         }
 
         private synchronized List<FrameData> mutableFrames() {
+            if (this.frames instanceof UnreadFrames) {
+                Method from = ((UnreadFrames)this.frames).from;
+                this.frames = from != null ? from.mutableFrames()
+                        : ClassInfo.this.readFrames(this.getOriginalName(), this.getOriginalDesc());
+            }
             if (this.frames == ClassInfo.EMPTY_FRAMES) {
                 this.frames = new ArrayList<FrameData>();
             }
             return this.frames;
         }
-        
+
+        /**
+         * A copy reads unread frames from this method, so they come from the
+         * class that declares it
+         */
+        private synchronized List<FrameData> framesForCopy() {
+            return this.frames instanceof UnreadFrames ? new UnreadFrames(this) : this.mutableFrames();
+        }
+
         @Override
         public ClassInfo getOwner() {
             return ClassInfo.this;
@@ -679,6 +693,10 @@ public final class ClassInfo {
             super(name, desc, access, injected);
         }
 
+        Field(int access, String name, String desc) {
+            super(access, name, desc);
+        }
+
         @Override
         public ClassInfo getOwner() {
             return ClassInfo.this;
@@ -699,20 +717,67 @@ public final class ClassInfo {
         }
     }
 
-    private static final ILogger logger = MixinService.getService().getLogger("CleanMix");
+    static final ILogger logger = MixinService.getService().getLogger("CleanMix");
     
-    private static final Profiler profiler = Profiler.getProfiler("meta");
+    static final Profiler profiler = Profiler.getProfiler("meta");
 
     /**
      * Must be initialised before {@link #OBJECT}, whose members intern their names
      */
-    private static final UnaryOperator<String> interner = MixinService.getService() instanceof ICleanMixinService
+    static final UnaryOperator<String> interner = MixinService.getService() instanceof ICleanMixinService
             ? ((ICleanMixinService) MixinService.getService()).getStringInterner(InternSource.CLASS_INFO)
             : UnaryOperator.<String>identity();
 
-    private static final String JAVA_LANG_OBJECT = "java/lang/Object";
+    static final String JAVA_LANG_OBJECT = "java/lang/Object";
 
-    private static final List<FrameData> EMPTY_FRAMES = Collections.emptyList();
+    static final List<FrameData> EMPTY_FRAMES = Collections.emptyList();
+
+    static final List<FrameData> UNREAD_FRAMES = new UnreadFrames(null);
+
+    private static final int[] EMPTY_INTS = new int[0];
+
+    private static final String[] EMPTY_STRINGS = new String[0];
+
+    @SuppressWarnings("unchecked")
+    private static final List<FrameData>[] EMPTY_FRAME_LISTS = (List<FrameData>[])new List<?>[0];
+
+    /**
+     * Marker for a signature nobody has looked at yet, so {@link #signature}
+     * can tell unknown apart from known absent (null)
+     */
+    private static final Object UNKNOWN_SIGNATURE = new Object();
+
+    /**
+     * Set when the header came from a {@link Class} rather than a class file
+     */
+    private static final int FROM_REFLECTION = 1 << 27;
+
+    /**
+     * Frames of a declared method, read from the owner's bytecode on first
+     * request
+     */
+    private static final class UnreadFrames extends AbstractList<FrameData> {
+
+        /**
+         * The method a copy reads them from, null to read the owner's bytecode
+         */
+        final Method from;
+
+        UnreadFrames(Method from) {
+            this.from = from;
+        }
+
+        @Override
+        public FrameData get(int index) {
+            throw new IndexOutOfBoundsException();
+        }
+
+        @Override
+        public int size() {
+            return 0;
+        }
+
+    }
 
     /**
      * Loading and parsing classes is expensive, so keep a cache of all the
@@ -720,7 +785,7 @@ public final class ClassInfo {
      */
     private static final Map<String, ClassInfo> cache = new HashMap<String, ClassInfo>();
 
-    private static final ClassInfo OBJECT = new ClassInfo();
+    static final ClassInfo OBJECT = new ClassInfo();
 
     /**
      * Number of times a placeholder ClassInfo has been replaced by the metadata
@@ -735,45 +800,53 @@ public final class ClassInfo {
     }
 
     /**
+     * Set on inner classes
+     *
+     * <p>Stored above the access flags, which ASM fills up to bit 17
+     * with its pseudo-flags.</p>
+     */
+    static final int INNER = 1 << 30;
+
+    /**
+     * Set if this is not an inner class, or is an inner class that does not
+     * reference its outer class
+     */
+    static final int PROBABLY_STATIC = 1 << 29;
+
+    /**
+     * Records the class declaration's interface bit before inner-class access overrides it
+     */
+    static final int INTERFACE = 1 << 28;
+
+    /**
+     * Internal flags stored on {@link #flags}, masked out of {@link #getAccess}
+     */
+    private static final int INTERNAL_FLAGS = ClassInfo.INNER | ClassInfo.PROBABLY_STATIC | ClassInfo.INTERFACE | ClassInfo.FROM_REFLECTION;
+
+    /**
      * Class name (binary name)
      */
     private final String name;
 
     /**
-     * Class superclass name (binary name)
+     * Superclass name (binary name), null for java/lang/Object and module-info
      */
     private final String superName;
 
     /**
-     * Outer class name
+     * Outer class name, null when this is not an inner class
      */
     private final String outerName;
-    
-    /**
-     * Interfaces
-     */
-    private final Set<String> interfaces;
-    
-    /**
-     * Constructors and initialisers in this class
-     */
-    private final Set<Method> initialisers;
 
     /**
-     * Methods in this class
+     * Access flags, plus {@link #INNER}, {@link #PROBABLY_STATIC}, {@link #INTERFACE} and {@link #FROM_REFLECTION}
      */
-    private final Set<Method> methods;
+    private final int flags;
 
     /**
-     * Public and protected fields in this class
+     * Declared interfaces, replaced rather than appended to
      */
-    private final Set<Field> fields;
-
-    /**
-     * Mixin and target state, created on demand since most classes are
-     * neither
-     */
-    private Role role;
+    private volatile String[] interfaces;
 
     /**
      * Declared nest attributes, null when the class declares none
@@ -781,47 +854,31 @@ public final class ClassInfo {
     private final Nest nest;
 
     /**
-     * Set on inner classes
-     *
-     * <p>Stored above the access flags, which ASM fills up to bit 17
-     * with its pseudo-flags.</p>
-     */
-    private static final int INNER = 1 << 30;
-
-    /**
-     * Set if this is not an inner class, or is an inner class that does not
-     * reference its outer class
-     */
-    private static final int PROBABLY_STATIC = 1 << 29;
-
-    /**
-     * Records the class declaration's interface bit before inner-class access overrides it
-     */
-    private static final int INTERFACE = 1 << 28;
-
-    /**
-     * Access flags, plus {@link #INNER}, {@link #PROBABLY_STATIC} and {@link #INTERFACE}
-     */
-    private final int flags;
-
-    /**
      * Superclass reference, not initialised until required
      */
     private ClassInfo superClass;
 
-    /**
-     * Outer class reference, not initialised until required
-     */
-    private ClassInfo outerClass;
-
     private int referencesGeneration;
-    
-    /**
-     * Class signature, lazy-loaded where possible
-     */
-    private ClassSignature signature;
 
-    private static final class Role {
+    /**
+     * Null when the class is known to declare no signature,
+     * {@link #UNKNOWN_SIGNATURE} when nobody has looked, a String once read
+     * but not yet parsed, a {@link ClassSignature} once resolved
+     */
+    private volatile Object signature;
+
+    /**
+     * Declared members, null until first needed on classes built from
+     * {@link ClassMetadata} or {@link Class}
+     */
+    private volatile Members members;
+
+    /**
+     * Mixin and target state, which most classes never need
+     */
+    private volatile Role role;
+
+    static class Role {
 
         /**
          * Mixin info if this class is a mixin itself
@@ -842,13 +899,16 @@ public final class ClassInfo {
 
     }
 
+    /**
+     * Declared nest attributes
+     */
     private static final class Nest {
 
         final String host;
 
-        final Set<String> members;
+        final String[] members;
 
-        Nest(String host, Set<String> members) {
+        Nest(String host, String[] members) {
             this.host = host;
             this.members = members;
         }
@@ -856,32 +916,254 @@ public final class ClassInfo {
     }
 
     /**
-     * Private constructor used to initialise the ClassInfo for {@link Object}
+     * A class's declared fields and methods as flat parallel arrays, with
+     * member objects built on demand so each member keeps one object across
+     * renames and remaps
+     */
+    private static final class Members {
+
+        static final Members EMPTY = new Members(EMPTY_INTS, EMPTY_STRINGS, EMPTY_STRINGS, EMPTY_INTS, EMPTY_STRINGS, EMPTY_STRINGS);
+
+        final int[] fieldAccess;
+
+        final String[] fieldNames;
+
+        final String[] fieldDescs;
+
+        final int[] methodAccess;
+
+        final String[] methodNames;
+
+        final String[] methodDescs;
+
+        Method[] methods;
+
+        Field[] fields;
+
+        List<Method> addedMethods;
+
+        List<Field> addedFields;
+
+        List<FrameData>[] methodFrames;
+
+        Members(int[] fieldAccess, String[] fieldNames, String[] fieldDescs, int[] methodAccess, String[] methodNames,
+                String[] methodDescs) {
+            this.fieldAccess = fieldAccess;
+            this.fieldNames = fieldNames;
+            this.fieldDescs = fieldDescs;
+            this.methodAccess = methodAccess;
+            this.methodNames = methodNames;
+            this.methodDescs = methodDescs;
+        }
+
+        /**
+         * The members of {@link Object}, which nobody reads from bytecode
+         */
+        static Members forObject() {
+            String[] names = {
+                "<init>", "getClass", "hashCode", "equals", "clone", "toString", "notify", "notifyAll", "wait", "wait",
+                "wait", "finalize"
+            };
+            String[] descs = {
+                "()V", "()Ljava/lang/Class;", "()I", "(Ljava/lang/Object;)Z", "()Ljava/lang/Object;", "()Ljava/lang/String;",
+                "()V", "()V", "(J)V", "(JI)V", "()V", "()V"
+            };
+            int[] access = new int[names.length];
+            Arrays.fill(access, Opcodes.ACC_PUBLIC);
+            for (int i = 0; i < names.length; i++) {
+                names[i] = ClassInfo.interner.apply(names[i]);
+                descs[i] = ClassInfo.interner.apply(descs[i]);
+            }
+            return new Members(EMPTY_INTS, EMPTY_STRINGS, EMPTY_STRINGS, access, names, descs);
+        }
+
+        static Members fromClassMembers(ClassMembers classMembers) {
+            ClassMembers.Table fields = classMembers.getFields();
+            ClassMembers.Table methods = classMembers.getMethods();
+            if (fields.size() == 0 && methods.size() == 0) {
+                return Members.EMPTY;
+            }
+            int[] fieldAccess = fields.size() > 0 ? new int[fields.size()] : EMPTY_INTS;
+            String[] fieldNames = fields.size() > 0 ? new String[fields.size()] : EMPTY_STRINGS;
+            String[] fieldDescs = fields.size() > 0 ? new String[fields.size()] : EMPTY_STRINGS;
+            Members.copy(fields, fieldAccess, fieldNames, fieldDescs);
+            int[] methodAccess = methods.size() > 0 ? new int[methods.size()] : EMPTY_INTS;
+            String[] methodNames = methods.size() > 0 ? new String[methods.size()] : EMPTY_STRINGS;
+            String[] methodDescs = methods.size() > 0 ? new String[methods.size()] : EMPTY_STRINGS;
+            Members.copy(methods, methodAccess, methodNames, methodDescs);
+            return new Members(fieldAccess, fieldNames, fieldDescs, methodAccess, methodNames, methodDescs);
+        }
+
+        private static void copy(ClassMembers.Table table, int[] access, String[] names, String[] descs) {
+            for (int i = 0; i < names.length; i++) {
+                access[i] = table.getAccess(i);
+                names[i] = ClassInfo.interner.apply(table.getName(i));
+                descs[i] = ClassInfo.interner.apply(table.getDesc(i));
+            }
+        }
+
+        @SuppressWarnings("unchecked")
+        static Members fromClassNode(ClassNode classNode, boolean isMixin) {
+            if (classNode.fields.isEmpty() && classNode.methods.isEmpty()) {
+                return Members.EMPTY;
+            }
+            int[] fieldAccess = classNode.fields.isEmpty() ? ClassInfo.EMPTY_INTS : new int[classNode.fields.size()];
+            String[] fieldNames = classNode.fields.isEmpty() ? ClassInfo.EMPTY_STRINGS : new String[fieldAccess.length];
+            String[] fieldDescs = classNode.fields.isEmpty() ? ClassInfo.EMPTY_STRINGS : new String[fieldAccess.length];
+            int index = 0;
+            for (FieldNode field : classNode.fields) {
+                int flags = field.access;
+                if (isMixin) {
+                    flags |= Member.INJECTED;
+                }
+                if (field.visibleAnnotations != null && !field.visibleAnnotations.isEmpty()) {
+                    if (Annotations.getVisible(field, Unique.class) != null) {
+                        flags |= Member.UNIQUE;
+                    }
+                    if (Annotations.getVisible(field, Shadow.class) != null) {
+                        if (Annotations.getVisible(field, Final.class) != null) {
+                            flags |= Member.DECORATED_FINAL;
+                        }
+                        if (Annotations.getVisible(field, Mutable.class) != null) {
+                            flags |= Member.DECORATED_MUTABLE;
+                        }
+                    }
+                }
+                fieldAccess[index] = flags;
+                fieldNames[index] = ClassInfo.interner.apply(field.name);
+                fieldDescs[index] = ClassInfo.interner.apply(field.desc);
+                index++;
+            }
+            int[] methodAccess = classNode.methods.isEmpty() ? ClassInfo.EMPTY_INTS : new int[classNode.methods.size()];
+            String[] methodNames = classNode.methods.isEmpty() ? ClassInfo.EMPTY_STRINGS : new String[methodAccess.length];
+            String[] methodDescs = classNode.methods.isEmpty() ? ClassInfo.EMPTY_STRINGS : new String[methodAccess.length];
+            index = 0;
+            for (MethodNode method : classNode.methods) {
+                int flags = method.access;
+                if (isMixin) {
+                    flags |= Member.INJECTED;
+                }
+                if (method.visibleAnnotations != null && !method.visibleAnnotations.isEmpty()) {
+                    if (Annotations.getVisible(method, Unique.class) != null) {
+                        flags |= Member.UNIQUE;
+                    }
+                    if (Annotations.getSingleVisible(method, Accessor.class, Invoker.class) != null) {
+                        flags |= Member.ACCESSOR;
+                    }
+                    if (Annotations.getVisible(method, Final.class) != null) {
+                        flags |= Member.DECORATED_FINAL;
+                    }
+                    if (Annotations.getVisible(method, Mutable.class) != null) {
+                        flags |= Member.DECORATED_MUTABLE;
+                    }
+                }
+                methodAccess[index] = flags;
+                methodNames[index] = ClassInfo.interner.apply(method.name);
+                methodDescs[index] = ClassInfo.interner.apply(method.desc);
+                index++;
+            }
+            return new Members(fieldAccess, fieldNames, fieldDescs, methodAccess, methodNames, methodDescs);
+        }
+
+        static Members fromClass(Class<?> cls) {
+            java.lang.reflect.Field[] declaredFields = cls.getDeclaredFields();
+            java.lang.reflect.Method[] declaredMethods = cls.getDeclaredMethods();
+            Constructor<?>[] declaredConstructors = cls.getDeclaredConstructors();
+            int fieldCount = 0;
+            for (java.lang.reflect.Field field : declaredFields) {
+                if ((field.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) != 0) {
+                    fieldCount++;
+                }
+            }
+            int methodCount = 0;
+            for (java.lang.reflect.Method method : declaredMethods) {
+                if ((method.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) != 0) {
+                    methodCount++;
+                }
+            }
+            for (Constructor<?> ctor : declaredConstructors) {
+                if ((ctor.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) != 0) {
+                    methodCount++;
+                }
+            }
+            if (fieldCount == 0 && methodCount == 0) {
+                return Members.EMPTY;
+            }
+            int[] fieldAccess = fieldCount == 0 ? ClassInfo.EMPTY_INTS : new int[fieldCount];
+            String[] fieldNames = fieldCount == 0 ? ClassInfo.EMPTY_STRINGS : new String[fieldCount];
+            String[] fieldDescs = fieldCount == 0 ? ClassInfo.EMPTY_STRINGS : new String[fieldCount];
+            int index = 0;
+            for (java.lang.reflect.Field field : declaredFields) {
+                if ((field.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) == 0) {
+                    continue;
+                }
+                fieldAccess[index] = field.getModifiers();
+                fieldNames[index] = ClassInfo.interner.apply(field.getName());
+                fieldDescs[index] = ClassInfo.interner.apply(org.objectweb.asm.Type.getDescriptor(field.getType()));
+                index++;
+            }
+            int[] methodAccess = methodCount == 0 ? ClassInfo.EMPTY_INTS : new int[methodCount];
+            String[] methodNames = methodCount == 0 ? ClassInfo.EMPTY_STRINGS : new String[methodCount];
+            String[] methodDescs = methodCount == 0 ? ClassInfo.EMPTY_STRINGS : new String[methodCount];
+            index = 0;
+            String init = ClassInfo.interner.apply("<init>");
+            for (Constructor<?> ctor : declaredConstructors) {
+                if ((ctor.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) == 0) {
+                    continue;
+                }
+                methodAccess[index] = ctor.getModifiers();
+                methodNames[index] = init;
+                methodDescs[index] = ClassInfo.interner.apply(org.objectweb.asm.Type.getConstructorDescriptor(ctor));
+                index++;
+            }
+            for (java.lang.reflect.Method method : declaredMethods) {
+                if ((method.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) == 0) {
+                    continue;
+                }
+                methodAccess[index] = method.getModifiers();
+                methodNames[index] = ClassInfo.interner.apply(method.getName());
+                methodDescs[index] = ClassInfo.interner.apply(org.objectweb.asm.Type.getMethodDescriptor(method));
+                index++;
+            }
+            return new Members(fieldAccess, fieldNames, fieldDescs, methodAccess, methodNames, methodDescs);
+        }
+
+    }
+
+    /**
+     * Initialise the ClassInfo for {@link Object}
      */
     private ClassInfo() {
         this.name = ClassInfo.JAVA_LANG_OBJECT;
         this.superName = null;
         this.outerName = null;
-        this.initialisers = ImmutableSet.<Method>of(
-            new Method("<init>", "()V")
-        );
-        this.methods = ImmutableSet.<Method>of(
-            new Method("getClass", "()Ljava/lang/Class;"),
-            new Method("hashCode", "()I"),
-            new Method("equals", "(Ljava/lang/Object;)Z"),
-            new Method("clone", "()Ljava/lang/Object;"),
-            new Method("toString", "()Ljava/lang/String;"),
-            new Method("notify", "()V"),
-            new Method("notifyAll", "()V"),
-            new Method("wait", "(J)V"),
-            new Method("wait", "(JI)V"),
-            new Method("wait", "()V"),
-            new Method("finalize", "()V")
-        );
-        this.fields = Collections.<Field>emptySet();
-        this.interfaces = Collections.<String>emptySet();
         this.flags = Opcodes.ACC_PUBLIC | ClassInfo.PROBABLY_STATIC;
+        this.interfaces = ClassInfo.EMPTY_STRINGS;
         this.nest = null;
+        this.signature = null;
+        this.members = Members.forObject();
+    }
+
+    /**
+     * Initialise a ClassInfo from service-supplied {@link ClassMetadata},
+     * header only. Members are loaded on demand
+     */
+    private ClassInfo(ClassMetadata metadata) {
+        boolean hasInnerEntry = metadata.getInnerAccess() >= 0;
+        String outerFieldDesc = metadata.getOuterFieldDesc();
+        boolean isProbablyStatic = outerFieldDesc == null;
+        boolean isInner = hasInnerEntry || metadata.getEnclosingClass() != null || !isProbablyStatic;
+        this.name = ClassInfo.interner.apply(metadata.getName());
+        this.superName = ClassInfo.resolveSuperName(this.name, metadata.getSuperName(), metadata.getAccess());
+        this.outerName = ClassInfo.internNullable(hasInnerEntry ? metadata.getInnerOuterName()
+                : metadata.getEnclosingClass() != null ? metadata.getEnclosingClass() : ClassInfo.stripDescriptor(outerFieldDesc));
+        this.flags = (hasInnerEntry ? metadata.getInnerAccess() : metadata.getAccess())
+                | (isInner ? ClassInfo.INNER : 0)
+                | (isProbablyStatic ? ClassInfo.PROBABLY_STATIC : 0)
+                | ((metadata.getAccess() & Opcodes.ACC_INTERFACE) != 0 ? ClassInfo.INTERFACE : 0);
+        this.interfaces = ClassInfo.internStrings(metadata.getInterfaces());
+        this.nest = ClassInfo.createNest(metadata.getNestHost(), metadata.getNestMembers());
+        this.signature = ClassInfo.internNullable(metadata.getSignature());
     }
 
     /**
@@ -892,143 +1174,424 @@ public final class ClassInfo {
     private ClassInfo(ClassNode classNode) {
         Section timer = ClassInfo.profiler.begin(Profiler.ROOT, "class.meta");
         try {
-            this.name = ClassInfo.interner.apply(classNode.name);
-            this.superName = classNode.superName != null ? ClassInfo.interner.apply(classNode.superName) : ClassInfo.JAVA_LANG_OBJECT;
-            this.initialisers = new HashSet<Method>();
-            this.methods = new HashSet<Method>();
-            this.fields = new HashSet<Field>();
-            this.interfaces = new HashSet<String>();
-            boolean isMixin = classNode instanceof MixinClassNode;
-            if (isMixin) {
-                this.role().mixin = ((MixinClassNode)classNode).getMixin();
-            }
-
-            for (String iface : classNode.interfaces) {
-                this.interfaces.add(ClassInfo.interner.apply(iface));
-            }
-
-            for (MethodNode method : classNode.methods) {
-                this.addMethod(method, isMixin);
-            }
-
-            boolean isProbablyStatic = true;
-            String outerName = classNode.outerClass;
-            for (FieldNode field : classNode.fields) {
-                if ((field.access & Opcodes.ACC_SYNTHETIC) != 0) {
-                    if (field.name.startsWith("this$")) {
-                        isProbablyStatic = false;
-                        if (outerName == null) {
-                            outerName = field.desc;
-                            if (outerName != null && outerName.startsWith("L") && outerName.endsWith(";")) {
-                                outerName = outerName.substring(1, outerName.length() - 1);
-                            }
-                        }
-                    }
-                }
-
-                this.fields.add(new Field(field, isMixin));
-            }
-
-            this.signature = ClassSignature.ofLazy(classNode);
-            
+            FieldNode outerField = ClassInfo.outerField(classNode);
+            boolean isProbablyStatic = outerField == null;
             int access = classNode.access;
-            boolean isInner = outerName != null;
-            
+            boolean isInner = classNode.outerClass != null || !isProbablyStatic;
+            String outerName = classNode.outerClass;
+            InnerClassNode self = null;
             for (InnerClassNode innerClass : classNode.innerClasses) {
-                if (this.name.equals(innerClass.name)) {
-                    access = innerClass.access;
-                    isInner = true;
-                    outerName = innerClass.outerName;
+                if (classNode.name.equals(innerClass.name)) {
+                    self = innerClass;
                 }
             }
-            
+            if (self != null) {
+                access = self.access;
+                isInner = true;
+                outerName = self.outerName;
+            } else if (outerName == null && outerField != null) {
+                outerName = ClassInfo.stripDescriptor(outerField.desc);
+            }
+            this.name = ClassInfo.interner.apply(classNode.name);
+            this.superName = ClassInfo.resolveSuperName(this.name, classNode.superName, classNode.access);
+            this.outerName = ClassInfo.internNullable(outerName);
             this.flags = access | (isInner ? ClassInfo.INNER : 0) | (isProbablyStatic ? ClassInfo.PROBABLY_STATIC : 0)
                     | ((classNode.access & Opcodes.ACC_INTERFACE) != 0 ? ClassInfo.INTERFACE : 0);
-            this.outerName = outerName != null ? ClassInfo.interner.apply(outerName) : null;
-
-            Nest nest = null;
-            if (MixinEnvironment.getCompatibilityLevel().supports(LanguageFeatures.NESTING)) {
-                String nestHost = ClassNodeAdapter.getNestHostClass(classNode);
-                List<String> nestMembers = ClassNodeAdapter.getNestMembers(classNode);
-                if (nestHost != null || nestMembers != null) {
-                    nest = new Nest(nestHost, nestMembers != null ? new LinkedHashSet<String>(nestMembers) : null);
-                }
+            this.interfaces = ClassInfo.internStrings(classNode.interfaces);
+            boolean isMixin = classNode instanceof MixinClassNode;
+            if (isMixin) {
+                this.role(true).mixin = ((MixinClassNode)classNode).getMixin();
             }
-            this.nest = nest;
+            this.nest = ClassInfo.createNest(ClassNodeAdapter.getNestHostClass(classNode), ClassNodeAdapter.getNestMembers(classNode));
+            this.signature = ClassInfo.internNullable(classNode.signature);
+            this.members = Members.fromClassNode(classNode, isMixin);
         } finally {
             timer.end();
         }
     }
 
+    /**
+     * Initialise a ClassInfo from a {@link Class}, header only. Members are
+     * reflected on demand
+     */
     private ClassInfo(Class<?> cls) {
-        this.name = getName(cls);
-        this.superName = cls.getSuperclass() != null ? getName(cls.getSuperclass()) : ClassInfo.JAVA_LANG_OBJECT;
-        this.initialisers = new HashSet<Method>();
-        this.methods = new HashSet<Method>();
-        this.fields = new HashSet<Field>();
-        Class<?>[] interfaces = cls.getInterfaces();
-        this.interfaces = new HashSet<String>(interfaces.length);
-        this.nest = null;
-
-        for (Class<?> iface : interfaces) {
-            this.interfaces.add(getName(iface));
-        }
-
-        for (Constructor<?> ctor : cls.getDeclaredConstructors()) {
-            if ((ctor.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) == 0) {
-                continue;
-            }
-
-            this.initialisers.add(new Method(ctor.getName(), org.objectweb.asm.Type.getConstructorDescriptor(ctor), ctor.getModifiers()));
-        }
-
-        for (java.lang.reflect.Method method : cls.getDeclaredMethods()) {
-            if ((method.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) == 0) {
-                continue;
-            }
-
-            this.methods.add(new Method(method.getName(), org.objectweb.asm.Type.getMethodDescriptor(method), method.getModifiers()));
-        }
-
-        for (java.lang.reflect.Field field : cls.getDeclaredFields()) {
-            if ((field.getModifiers() & (Modifier.PROTECTED | Modifier.PUBLIC)) == 0) {
-                continue;
-            }
-
-            this.fields.add(new Field(field.getName(), org.objectweb.asm.Type.getDescriptor(field.getType()), field.getModifiers()));
-        }
-
-
         boolean isInner = cls.getEnclosingClass() != null;
         boolean isProbablyStatic = !isInner || Modifier.isStatic(cls.getModifiers());
-        this.flags = cls.getModifiers() | (isInner ? ClassInfo.INNER : 0) | (isProbablyStatic ? ClassInfo.PROBABLY_STATIC : 0)
-                | (cls.isInterface() ? ClassInfo.INTERFACE : 0);
-        this.outerName = cls.getDeclaringClass() != null ? getName(cls.getDeclaringClass()) : null;
+        this.name = ClassInfo.interner.apply(ClassInfo.getName(cls));
+        this.superName = cls == Object.class ? null : (cls.getSuperclass() != null
+                ? ClassInfo.interner.apply(ClassInfo.getName(cls.getSuperclass())) : ClassInfo.JAVA_LANG_OBJECT);
+        this.outerName = ClassInfo.internNullable(cls.getDeclaringClass() != null ? ClassInfo.getName(cls.getDeclaringClass()) : null);
+        this.flags = cls.getModifiers() | ClassInfo.FROM_REFLECTION | (isInner ? ClassInfo.INNER : 0)
+                | (isProbablyStatic ? ClassInfo.PROBABLY_STATIC : 0) | (cls.isInterface() ? ClassInfo.INTERFACE : 0);
+        Class<?>[] ifaces = cls.getInterfaces();
+        this.interfaces = ifaces.length == 0 ? ClassInfo.EMPTY_STRINGS : new String[ifaces.length];
+        for (int i = 0; i < ifaces.length; i++) {
+            this.interfaces[i] = ClassInfo.interner.apply(ClassInfo.getName(ifaces[i]));
+        }
+        this.nest = null;
+        this.signature = ClassInfo.UNKNOWN_SIGNATURE;
     }
 
     private static String getName(Class<?> cls) {
         return cls.getName().replace('.', '/');
     }
 
-    void addInterface(String iface) {
-        this.interfaces.add(iface);
-        this.getSignature().addInterface(iface);
+    private static String internNullable(String value) {
+        return value != null ? ClassInfo.interner.apply(value) : null;
     }
 
-    void addMethod(MethodNode method) {
-        this.addMethod(method, true);
-    }
-
-    void addField(FieldNode field) {
-        this.fields.add(new Field(field, true));
-    }
-
-    private void addMethod(MethodNode method, boolean injected) {
-        if (method.name.startsWith("<")) {
-            this.initialisers.add(new Method(method, injected));
-        } else {
-            this.methods.add(new Method(method, injected));
+    private static String[] internStrings(List<String> list) {
+        if (list == null || list.isEmpty()) {
+            return ClassInfo.EMPTY_STRINGS;
         }
+        String[] strings = new String[list.size()];
+        for (int i = 0; i < strings.length; i++) {
+            strings[i] = ClassInfo.interner.apply(list.get(i));
+        }
+        return strings;
+    }
+
+    /**
+     * Null only for java/lang/Object and module-info, so {@link #getSuperClass}
+     * cannot recurse back into the same class
+     */
+    private static String resolveSuperName(String name, String superName, int access) {
+        if (superName != null) {
+            return ClassInfo.interner.apply(superName);
+        }
+        if (ClassInfo.JAVA_LANG_OBJECT.equals(name) || (access & Opcodes.ACC_MODULE) != 0) {
+            return null;
+        }
+        return ClassInfo.JAVA_LANG_OBJECT;
+    }
+
+    private static String stripDescriptor(String desc) {
+        if (desc == null) {
+            return null;
+        }
+        return desc.startsWith("L") && desc.endsWith(";") ? desc.substring(1, desc.length() - 1) : desc;
+    }
+
+    /**
+     * The first synthetic this$ field, which inner classes that reference
+     * their outer class declare
+     */
+    private static FieldNode outerField(ClassNode classNode) {
+        for (FieldNode field : classNode.fields) {
+            if ((field.access & Opcodes.ACC_SYNTHETIC) != 0 && field.name.startsWith("this$")) {
+                return field;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isInitialiser(String name) {
+        return name.startsWith("<");
+    }
+
+    private static Nest createNest(String host, List<String> members) {
+        if (host == null && (members == null || members.isEmpty())) {
+            return null;
+        }
+        return new Nest(ClassInfo.internNullable(host), ClassInfo.internStrings(members));
+    }
+
+    private static List<FrameData> gatherFrames(MethodNode method) {
+        int count = 0;
+        for (AbstractInsnNode insn : method.instructions) {
+            if (insn instanceof FrameNode) {
+                count++;
+            }
+        }
+        if (count == 0) {
+            return ClassInfo.EMPTY_FRAMES;
+        }
+        List<FrameData> frames = new ArrayList<FrameData>(count);
+        int firstNonArgLocal = Bytecode.getFirstNonArgLocalIndex(method);
+        int index = 0;
+        for (AbstractInsnNode insn : method.instructions) {
+            if (insn instanceof FrameNode) {
+                frames.add(new FrameData(index, (FrameNode)insn, firstNonArgLocal));
+            }
+            index++;
+        }
+        return frames;
+    }
+
+    /**
+     * Mixin and target state, which most classes never need
+     *
+     * @param create whether to create the role when absent
+     * @return null when create is false and the class has none yet
+     */
+    private Role role(boolean create) {
+        Role role = this.role;
+        if (role == null && create) {
+            synchronized (this) {
+                role = this.role;
+                if (role == null) {
+                    role = this.role = new Role();
+                }
+            }
+        }
+        return role;
+    }
+
+    private Members members() {
+        Members members = this.members;
+        return members != null ? members : this.loadMembers();
+    }
+
+    private synchronized Members loadMembers() {
+        if (this.members == null) {
+            this.members = this.readMembers();
+        }
+        return this.members;
+    }
+
+    private Members readMembers() {
+        if ((this.flags & ClassInfo.FROM_REFLECTION) != 0) {
+            try {
+                return Members.fromClass(Class.forName(this.name.replace('/', '.'), false, ClassInfo.class.getClassLoader()));
+            } catch (Exception ex) {
+                ClassInfo.logger.catching(Level.TRACE, ex);
+                ClassInfo.logger.warn("Error loading class: {} ({}: {})", this.name, ex.getClass().getName(), ex.getMessage());
+                return Members.EMPTY;
+            }
+        }
+        if (MixinService.getService() instanceof ICleanMixinService) {
+            ClassMembers classMembers = ((ICleanMixinService)MixinService.getService()).getClassMembers(this.name);
+            if (classMembers != null) {
+                return Members.fromClassMembers(classMembers);
+            }
+        }
+        ClassNode classNode = ClassInfo.readClassNode(this.name);
+        return classNode != null ? Members.fromClassNode(classNode, false) : Members.EMPTY;
+    }
+
+    /**
+     * Takes the signature and members from the node a transformation already
+     * read, so they are not read again
+     */
+    synchronized void seedFromClassNode(ClassNode classNode) {
+        if (this.signature == ClassInfo.UNKNOWN_SIGNATURE) {
+            this.signature = ClassInfo.internNullable(classNode.signature);
+        }
+        if (this.members == null) {
+            this.members = Members.fromClassNode(classNode, classNode instanceof MixinClassNode);
+        }
+    }
+
+    private synchronized ClassSignature resolveSignature() {
+        Object signature = this.signature;
+        ClassSignature resolved;
+        if (signature instanceof ClassSignature) {
+            resolved = (ClassSignature)signature;
+        } else if (signature instanceof String) {
+            resolved = ClassSignature.of((String)signature);
+        } else if (signature == ClassInfo.UNKNOWN_SIGNATURE) {
+            ClassNode classNode = ClassInfo.readClassNode(this.name);
+            resolved = classNode != null ? ClassSignature.of(classNode) : this.generateSignature();
+        } else {
+            resolved = this.generateSignature();
+        }
+        this.signature = resolved;
+        return resolved;
+    }
+
+    private ClassSignature generateSignature() {
+        ClassNode classNode = new ClassNode();
+        classNode.superName = this.superName;
+        classNode.interfaces = Arrays.<String>asList(this.interfaces);
+        return ClassSignature.of(classNode);
+    }
+
+    /**
+     * Frames for the declared method with the supplied original name and
+     * descriptor, reading this class's bytecode at most once
+     */
+    private synchronized List<FrameData> readFrames(String originalName, String originalDesc) {
+        List<FrameData>[] frames = this.loadFrames();
+        Members members = this.members;
+        for (int i = 0; i < members.methodNames.length; i++) {
+            if (members.methodNames[i].equals(originalName) && members.methodDescs[i].equals(originalDesc)) {
+                return frames[i];
+            }
+        }
+        return ClassInfo.EMPTY_FRAMES;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<FrameData>[] loadFrames() {
+        Members members = this.members();
+        if (members.methodFrames == null) {
+            int count = members.methodNames.length;
+            if (count == 0) {
+                return ClassInfo.EMPTY_FRAME_LISTS;
+            }
+            List<FrameData>[] frames = (List<FrameData>[])new List<?>[count];
+            Arrays.fill(frames, ClassInfo.EMPTY_FRAMES);
+            ClassNode classNode = ClassInfo.readClassNode(this.name);
+            if (classNode != null) {
+                for (MethodNode method : classNode.methods) {
+                    for (int i = 0; i < count; i++) {
+                        if (members.methodNames[i].equals(method.name) && members.methodDescs[i].equals(method.desc)) {
+                            frames[i] = ClassInfo.gatherFrames(method);
+                            break;
+                        }
+                    }
+                }
+            }
+            members.methodFrames = frames;
+        }
+        return members.methodFrames;
+    }
+
+    private Method method(int index) {
+        Members members = this.members();
+        if (members.methods == null) {
+            members.methods = new Method[members.methodNames.length];
+        }
+        Method method = members.methods[index];
+        if (method == null) {
+            List<FrameData> frames;
+            if (this == ClassInfo.OBJECT || (this.flags & ClassInfo.FROM_REFLECTION) != 0) {
+                frames = null;
+            } else if (members.methodFrames != null) {
+                frames = members.methodFrames[index];
+            } else {
+                frames = ClassInfo.UNREAD_FRAMES;
+            }
+            method = new Method(members.methodAccess[index], members.methodNames[index], members.methodDescs[index], frames);
+            members.methods[index] = method;
+        }
+        return method;
+    }
+
+    private Field field(int index) {
+        Members members = this.members();
+        if (members.fields == null) {
+            members.fields = new Field[members.fieldNames.length];
+        }
+        Field field = members.fields[index];
+        if (field == null) {
+            field = new Field(members.fieldAccess[index], members.fieldNames[index], members.fieldDescs[index]);
+            members.fields[index] = field;
+        }
+        return field;
+    }
+
+    /**
+     * Whether a member with this original name and descriptor is declared or
+     * was added, so that adding it again keeps the existing one
+     */
+    private boolean hasMember(Members members, String name, String desc, Type memberType) {
+        String[] names = memberType == Type.METHOD ? members.methodNames : members.fieldNames;
+        String[] descs = memberType == Type.METHOD ? members.methodDescs : members.fieldDescs;
+        for (int i = 0; i < names.length; i++) {
+            if (names[i].equals(name) && descs[i].equals(desc)) {
+                return true;
+            }
+        }
+        List<? extends Member> added = memberType == Type.METHOD ? members.addedMethods : members.addedFields;
+        if (added != null) {
+            for (Member member : added) {
+                if (member.getOriginalName().equals(name) && member.getOriginalDesc().equals(desc)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * {@link Members#EMPTY} is shared, so swap it for a private instance
+     * before anything gets added
+     */
+    private Members mutableMembers() {
+        Members members = this.members();
+        if (members == Members.EMPTY) {
+            members = new Members(ClassInfo.EMPTY_INTS, ClassInfo.EMPTY_STRINGS, ClassInfo.EMPTY_STRINGS,
+                    ClassInfo.EMPTY_INTS, ClassInfo.EMPTY_STRINGS, ClassInfo.EMPTY_STRINGS);
+            this.members = members;
+        }
+        return members;
+    }
+
+    synchronized void addInterface(String iface) {
+        String interned = ClassInfo.interner.apply(iface);
+        String[] interfaces = this.interfaces;
+        boolean found = false;
+        for (String existing : interfaces) {
+            if (existing.equals(interned)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            String[] updated = new String[interfaces.length + 1];
+            System.arraycopy(interfaces, 0, updated, 0, interfaces.length);
+            updated[interfaces.length] = interned;
+            this.interfaces = updated;
+        }
+        this.getSignature().addInterface(interned);
+    }
+
+    synchronized void addMethod(MethodNode method) {
+        Members members = this.mutableMembers();
+        if (!this.hasMember(members, method.name, method.desc, Type.METHOD)) {
+            if (members.addedMethods == null) {
+                members.addedMethods = new ArrayList<Method>();
+            }
+            members.addedMethods.add(new Method(method, true));
+        }
+    }
+
+    synchronized void addField(FieldNode field) {
+        Members members = this.mutableMembers();
+        if (!this.hasMember(members, field.name, field.desc, Type.FIELD)) {
+            if (members.addedFields == null) {
+                members.addedFields = new ArrayList<Field>();
+            }
+            members.addedFields.add(new Field(field, true));
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private synchronized <M extends Member> M findMember(String name, String desc, int flags, Type memberType) {
+        Members members = this.members();
+        boolean isMethod = memberType == Type.METHOD;
+        boolean skipInitialisers = !isMethod || (flags & ClassInfo.INCLUDE_INITIALISERS) == 0;
+        int[] access = isMethod ? members.methodAccess : members.fieldAccess;
+        String[] names = isMethod ? members.methodNames : members.fieldNames;
+        String[] descs = isMethod ? members.methodDescs : members.fieldDescs;
+        Member[] built = isMethod ? members.methods : members.fields;
+
+        for (int i = 0; i < names.length; i++) {
+            if (skipInitialisers && ClassInfo.isInitialiser(names[i])) {
+                continue;
+            }
+            Member member = built != null ? built[i] : null;
+            if (member != null) {
+                if (member.equals(name, desc) && member.matchesFlags(flags)) {
+                    return (M)member;
+                }
+            } else if (names[i].equals(name) && descs[i].equals(desc) && Member.matchesFlags(access[i], flags)) {
+                return (M)(isMethod ? this.method(i) : this.field(i));
+            }
+        }
+
+        List<? extends Member> added = isMethod ? members.addedMethods : members.addedFields;
+        if (added != null) {
+            for (Member member : added) {
+                if (!(skipInitialisers && ClassInfo.isInitialiser(member.getOriginalName())) && member.equals(name, desc)
+                        && member.matchesFlags(flags)) {
+                    return (M)member;
+                }
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -1036,7 +1599,7 @@ public final class ClassInfo {
      */
     void addMixin(MixinInfo mixin) {
         if (this.isMixin()) {
-            throw new IllegalArgumentException("Cannot add target " + this.name + " for " + mixin.getClassName() + " because the target is a mixin");
+            throw new IllegalArgumentException("Cannot add target " + this.getName() + " for " + mixin.getClassName() + " because the target is a mixin");
         }
         Role role = this.role();
         if (role.mixins == null) {
@@ -1057,18 +1620,17 @@ public final class ClassInfo {
     }
 
     private Role role() {
-        if (this.role == null) {
-            this.role = new Role();
-        }
-        return this.role;
+        return this.role(true);
     }
 
     private MixinInfo mixin() {
-        return this.role != null ? this.role.mixin : null;
+        Role role = this.role(false);
+        return role != null ? role.mixin : null;
     }
 
     private Set<MixinInfo> targetMixins() {
-        return this.role != null && this.role.mixins != null ? this.role.mixins : Collections.<MixinInfo>emptySet();
+        Role role = this.role(false);
+        return role != null && role.mixins != null ? role.mixins : Collections.<MixinInfo>emptySet();
     }
 
     /**
@@ -1078,8 +1640,9 @@ public final class ClassInfo {
         if (this.isMixin()) {
             return Collections.<IMixinInfo>emptySet();
         }
-        if (this.role != null && this.role.mixins != null) {
-            return Collections.<IMixinInfo>unmodifiableSet(this.role.mixins);
+        Role role = this.role(false);
+        if (role != null && role.mixins != null) {
+            return Collections.<IMixinInfo>unmodifiableSet(role.mixins);
         }
 
         return Collections.<IMixinInfo>unmodifiableSet(new AbstractSet<MixinInfo>() {
@@ -1104,8 +1667,9 @@ public final class ClassInfo {
      * Get all mixins which have been successfully applied to this class
      */
     public Set<IMixinInfo> getAppliedMixins() {
-        return this.role != null && this.role.appliedMixins != null
-                ? Collections.<IMixinInfo>unmodifiableSet(this.role.appliedMixins) : Collections.<IMixinInfo>emptySet();
+        Role role = this.role(false);
+        return role != null && role.appliedMixins != null
+                ? Collections.<IMixinInfo>unmodifiableSet(role.appliedMixins) : Collections.<IMixinInfo>emptySet();
     }
     
     /**
@@ -1149,8 +1713,9 @@ public final class ClassInfo {
         }
         
         ClassInfo outer = this;
-        while (outer != null && outer.outerName != null) {
-            outer = ClassInfo.forName(outer.outerName);
+        String outerName;
+        while (outer != null && (outerName = outer.getOuterName()) != null) {
+            outer = ClassInfo.forName(outerName);
             if (outer != null && !outer.isPublic()) {
                 return false;
             }
@@ -1220,19 +1785,22 @@ public final class ClassInfo {
      */
     public boolean isEnum() {
         // Match Class#isEnum
-        return (this.flags & Opcodes.ACC_ENUM) != 0 && this.superName.equals("java/lang/Enum");
+        return (this.flags & Opcodes.ACC_ENUM) != 0 && "java/lang/Enum".equals(this.getSuperName());
     }
 
     /**
      * Returns the answer to life, the universe and everything
      */
     public Set<String> getInterfaces() {
-        return Collections.<String>unmodifiableSet(this.interfaces);
+        String[] interfaces = this.interfaces;
+        return interfaces.length == 0 ? Collections.<String>emptySet()
+                : interfaces.length == 1 ? Collections.singleton(interfaces[0])
+                : ImmutableSet.<String>copyOf(interfaces);
     }
 
     @Override
     public String toString() {
-        return this.name;
+        return this.getName();
     }
     
     MethodMapper getMethodMapper() {
@@ -1244,7 +1812,7 @@ public final class ClassInfo {
     }
 
     public int getAccess() {
-        return this.flags & ~(ClassInfo.INNER | ClassInfo.PROBABLY_STATIC | ClassInfo.INTERFACE);
+        return this.flags & ~ClassInfo.INTERNAL_FLAGS;
     }
 
     /**
@@ -1258,22 +1826,23 @@ public final class ClassInfo {
      * Get the class name (java format)
      */
     public String getClassName() {
-        return this.name.replace('/', '.');
+        return this.getName().replace('/', '.');
     }
 
     /**
      * Get the class name (simple name, java format)
      */
     public String getSimpleName() {
-        int pos = this.name.lastIndexOf('/');
-        return pos < 0 ? this.name : this.name.substring(pos + 1);
+        String name = this.getName();
+        int pos = name.lastIndexOf('/');
+        return pos < 0 ? name : name.substring(pos + 1);
     }
     
     /**
      * Get the object type (ASM type)
      */
     public org.objectweb.asm.Type getType() {
-        return org.objectweb.asm.Type.getObjectType(this.name);
+        return org.objectweb.asm.Type.getObjectType(this.getName());
     }
 
     /**
@@ -1289,7 +1858,7 @@ public final class ClassInfo {
      */
     public ClassInfo getSuperClass() {
         this.refreshReferences();
-        if (this.superClass == null && this.superName != null) {
+        if (this.superClass == null && this.superName != null && !this.superName.equals(this.name)) {
             this.superClass = ClassInfo.forName(this.superName);
         }
 
@@ -1308,12 +1877,8 @@ public final class ClassInfo {
      * resolved or if this is not an inner class
      */
     public ClassInfo getOuterClass() {
-        this.refreshReferences();
-        if (this.outerClass == null && this.outerName != null) {
-            this.outerClass = ClassInfo.forName(this.outerName);
-        }
-
-        return this.outerClass;
+        String outerName = this.getOuterName();
+        return outerName != null ? ClassInfo.forName(outerName) : null;
     }
     
     /**
@@ -1322,21 +1887,27 @@ public final class ClassInfo {
      * @return signature as a {@link ClassSignature} instance
      */
     public ClassSignature getSignature() {
-        return this.signature.wake();
+        Object signature = this.signature;
+        return signature instanceof ClassSignature ? (ClassSignature)signature : this.resolveSignature();
     }
-    
+
     /**
      * Return the nest host declared in the class
      */
     public String getNestHost() {
-        return this.nest != null ? this.nest.host : null;
+        return this.nest != null && MixinEnvironment.getCompatibilityLevel().supports(LanguageFeatures.NESTING) ? this.nest.host : null;
     }
-    
+
     /**
      * Get nest members declared in the class
      */
     public Set<String> getNestMembers() {
-        return this.nest != null && this.nest.members != null ? Collections.<String>unmodifiableSet(this.nest.members) : Collections.<String>emptySet();
+        if (this.nest == null || !MixinEnvironment.getCompatibilityLevel().supports(LanguageFeatures.NESTING)) {
+            return Collections.<String>emptySet();
+        }
+        return this.nest.members.length == 0 ? Collections.<String>emptySet()
+                : this.nest.members.length == 1 ? Collections.singleton(this.nest.members[0])
+                : ImmutableSet.<String>copyOf(this.nest.members);
     }
     
     /**
@@ -1375,8 +1946,22 @@ public final class ClassInfo {
      *
      * @return read-only view of class methods
      */
-    public Set<Method> getMethods() {
-        return Collections.<Method>unmodifiableSet(this.methods);
+    public synchronized Set<Method> getMethods() {
+        Members members = this.members();
+        Set<Method> methods = new LinkedHashSet<Method>();
+        for (int i = 0; i < members.methodNames.length; i++) {
+            if (!ClassInfo.isInitialiser(members.methodNames[i])) {
+                methods.add(this.method(i));
+            }
+        }
+        if (members.addedMethods != null) {
+            for (Method method : members.addedMethods) {
+                if (!ClassInfo.isInitialiser(method.getOriginalName())) {
+                    methods.add(method);
+                }
+            }
+        }
+        return Collections.<Method>unmodifiableSet(methods);
     }
 
     /**
@@ -1420,7 +2005,7 @@ public final class ClassInfo {
      */
     private ClassInfo addMethodsRecursive(Set<Method> methods, boolean includeMixins) {
         if (this.isInterface()) {
-            for (Method method : this.methods) {
+            for (Method method : this.getMethods()) {
                 // Default methods take priority. They are removed later.
                 if (!method.isAbstract()) {
                     // Remove the old method so the new one is added.
@@ -1559,7 +2144,7 @@ public final class ClassInfo {
             return true;
         }
         
-        return this.findSuperClass(superClass.name, traversal, includeInterfaces) != null;
+        return this.findSuperClass(superClass.getName(), traversal, includeInterfaces) != null;
     }
 
     /**
@@ -1595,7 +2180,7 @@ public final class ClassInfo {
      * @return Matched superclass or null if not found
      */
     public ClassInfo findSuperClass(String superClass, Traversal traversal, boolean includeInterfaces) {
-        if (ClassInfo.OBJECT.name.equals(superClass)) {
+        if (ClassInfo.JAVA_LANG_OBJECT.equals(superClass)) {
             return null;
         }
         
@@ -1646,7 +2231,7 @@ public final class ClassInfo {
     }
 
     private ClassInfo findInterface(String superClass) {
-        for (String ifaceName : this.getInterfaces()) {
+        for (String ifaceName : this.interfaces) {
             ClassInfo iface = ClassInfo.forName(ifaceName);
             if (superClass.equals(ifaceName)) {
                 return iface;
@@ -1992,7 +2577,7 @@ public final class ClassInfo {
             for (String implemented : this.interfaces) {
                 ClassInfo iface = ClassInfo.forName(implemented);
                 if (iface == null) {
-                    ClassInfo.logger.debug("Failed to resolve declared interface {} on {}", implemented, this.name);
+                    ClassInfo.logger.debug("Failed to resolve declared interface {} on {}", implemented, this.getName());
                     continue;
 //                    throw new RuntimeException(new ClassNotFoundException(implemented));
                 }
@@ -2111,36 +2696,6 @@ public final class ClassInfo {
         return this.findMember(name, desc, flags, Type.FIELD);
     }
 
-    /**
-     * Finds the specified member in this class
-     *
-     * @param name Field name to search for
-     * @param desc Field signature to search for
-     * @param flags search flags
-     * @param memberType Type of member list to search
-     * @return the field object or null if the field could not be resolved
-     */
-    @SuppressWarnings("unchecked")
-    private <M extends Member> M findMember(String name, String desc, int flags, Type memberType) {
-        Set<M> members = (Set<M>)(memberType == Type.METHOD ? this.methods : this.fields);
-
-        for (M member : members) {
-            if (member.equals(name, desc) && member.matchesFlags(flags)) {
-                return member;
-            }
-        }
-        
-        if (memberType == Type.METHOD && (flags & ClassInfo.INCLUDE_INITIALISERS) != 0) {
-            for (Method ctor : this.initialisers) {
-                if (ctor.equals(name, desc) && ctor.matchesFlags(flags)) {
-                    return (M)ctor;
-                }
-            }
-        }
-
-        return null;
-    }
-
     /* (non-Javadoc)
      * @see java.lang.Object#equals(java.lang.Object)
      */
@@ -2149,7 +2704,7 @@ public final class ClassInfo {
         if (!(other instanceof ClassInfo)) {
             return false;
         }
-        return ((ClassInfo)other).name.equals(this.name);
+        return ((ClassInfo)other).getName().equals(this.getName());
     }
 
     /* (non-Javadoc)
@@ -2157,7 +2712,7 @@ public final class ClassInfo {
      */
     @Override
     public int hashCode() {
-        return this.name.hashCode();
+        return this.getName().hashCode();
     }
 
     /**
@@ -2173,13 +2728,15 @@ public final class ClassInfo {
         ClassInfo info = ClassInfo.cache.get(classNode.name);
         if (info == null) {
             info = new ClassInfo(classNode);
-            ClassInfo.cache.put(info.name, info);
+            ClassInfo.cache.put(info.getName(), info);
         } else if (classNode instanceof MixinClassNode && !info.isMixin() && info.targetMixins().isEmpty()) {
-            // Mixin editors can change the validation node after the placeholder was cached.
+            // Mixin editors can change the validation node after the placeholder was cached
             ClassInfo.logger.debug("Replacing placeholder class metadata for mixin {}", classNode.name);
             info = new ClassInfo(classNode);
-            ClassInfo.cache.put(info.name, info);
+            ClassInfo.cache.put(info.getName(), info);
             ClassInfo.mixinUpgrades.incrementAndGet();
+        } else {
+            info.seedFromClassNode(classNode);
         }
         return info;
     }
@@ -2188,7 +2745,6 @@ public final class ClassInfo {
         int generation = ClassInfo.getMixinUpgrades();
         if (this.referencesGeneration != generation) {
             this.superClass = null;
-            this.outerClass = null;
             this.referencesGeneration = generation;
         }
     }
@@ -2220,12 +2776,19 @@ public final class ClassInfo {
         ClassInfo info = ClassInfo.cache.get(className);
         if (!ClassInfo.cache.containsKey(className)) {
             try {
-                if (className.startsWith("java/")) { // this would ideally check the platform class loader for other jdk classes, but needs extra api to do so
+                // This would ideally check the platform classloader for other jdk classes, but needs extra api to do so
+                if (className.startsWith("java/")) {
                     info = new ClassInfo(Class.forName(className.replace('/', '.'), false, ClassInfo.class.getClassLoader()));
                 } else {
-                    int flags = MixinEnvironment.getCurrentEnvironment().getOption(Option.CLASSREADER_EXPAND_FRAMES) ? ClassReader.EXPAND_FRAMES : 0;
-                    ClassNode classNode = MixinService.getService().getBytecodeProvider().getClassNode(className, true, flags);
-                    info = new ClassInfo(classNode);
+                    ClassMetadata metadata = MixinService.getService() instanceof ICleanMixinService
+                            ? ((ICleanMixinService) MixinService.getService()).getClassMetadata(className)
+                            : null;
+                    if (metadata != null) {
+                        info = new ClassInfo(metadata);
+                    } else {
+                        ClassNode classNode = MixinService.getService().getBytecodeProvider().getClassNode(className, true, ClassInfo.readerFlags());
+                        info = new ClassInfo(classNode);
+                    }
                 }
             } catch (Exception ex) {
                 ClassInfo.logger.catching(Level.TRACE, ex);
@@ -2235,13 +2798,33 @@ public final class ClassInfo {
 
             // Put null in the cache if load failed
             // Share the key with info.name, but only when they match so lookups by className still hit
-            ClassInfo.cache.put(info != null && info.name.equals(className) ? info.name : className, info);
+            ClassInfo.cache.put(info != null && info.getName().equals(className) ? info.getName() : className, info);
             ClassInfo.logger.trace("Added class metadata for {} to metadata cache", className);
         }
 
         return info;
     }
     
+    private static int readerFlags() {
+        return MixinEnvironment.getCurrentEnvironment().getOption(Option.CLASSREADER_EXPAND_FRAMES) ? ClassReader.EXPAND_FRAMES : 0;
+    }
+
+    /**
+     * Reads a class as {@link #forName} would, for the parts loaded lazily
+     * (members, signatures, frames)
+     *
+     * @return null when the class can't be read
+     */
+    private static ClassNode readClassNode(String className) {
+        try {
+            return MixinService.getService().getBytecodeProvider().getClassNode(className, true, ClassInfo.readerFlags());
+        } catch (Exception ex) {
+            ClassInfo.logger.catching(Level.TRACE, ex);
+            ClassInfo.logger.warn("Error loading class: {} ({}: {})", className, ex.getClass().getName(), ex.getMessage());
+            return null;
+        }
+    }
+
     /**
      * Return a ClassInfo for the specified type descriptor, fetches the
      * ClassInfo from the cache where possible.
