@@ -882,6 +882,17 @@ final class MixinConfig implements Comparable<MixinConfig>, IMixinConfig {
         }
     }
 
+    void preparePluginMixins(Extensions extensions) {
+        if (this.plugin != null) {
+            List<String> pluginMixins = this.plugin.getMixins();
+            this.prepareMixins("companion plugin", pluginMixins, true, extensions);
+        }
+    }
+
+    List<MixinInfo> getMixins() {
+        return Collections.unmodifiableList(this.mixins);
+    }
+
     /**
      * CLEANROOM CHANGES:
      *
@@ -893,14 +904,8 @@ final class MixinConfig implements Comparable<MixinConfig>, IMixinConfig {
      * between mixins that are consumed while applying mixins at the same time.
      *
      * <p>Note that both of the aforementioned calls do NOT resolve the target classes.
-     *
-     * @param extensions the processor's internal extensions
      */
-    void postInitialise(Extensions extensions) {
-        if (this.plugin != null) {
-            List<String> pluginMixins = this.plugin.getMixins();
-            this.prepareMixins("companion plugin", pluginMixins, true, extensions);
-        }
+    void postInitialise() {
         for (MixinInfo mixin : this.mixins) {
             try {
                 mixin.conformInjectors();

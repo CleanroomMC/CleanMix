@@ -47,6 +47,7 @@ import org.spongepowered.asm.mixin.struct.SourceMap;
 import org.spongepowered.asm.mixin.transformer.ext.Extensions;
 import org.spongepowered.asm.mixin.transformer.ext.ITargetClassContext;
 import org.spongepowered.asm.mixin.transformer.ext.extensions.ExtensionCheckClass.ValidationFailedException;
+import org.spongepowered.asm.mixin.transformer.meta.MixinMerged;
 import org.spongepowered.asm.mixin.transformer.throwables.InvalidMixinException;
 import org.spongepowered.asm.service.MixinService;
 import org.spongepowered.asm.util.Annotations;
@@ -166,6 +167,7 @@ final class TargetClassContext extends ClassContext implements ITargetClassConte
         this.sessionId = sessionId;
         this.className = name;
         this.classNode = classNode;
+        TargetClassContext.checkNotMerged(sessionId, classNode);
         this.classInfo = ClassInfo.fromClassNode(classNode);
         this.signature = this.classInfo.getSignature();
         this.mixins = mixins;
@@ -176,6 +178,20 @@ final class TargetClassContext extends ClassContext implements ITargetClassConte
     @Override
     public String toString() {
         return this.className;
+    }
+
+    /**
+     * A session ID that stays the same across launches can't tell a class mixed in an earlier launch from one mixed in
+     * this one, so mixins must only ever receive bytes from before any mixin was applied.
+     */
+    private static void checkNotMerged(String sessionId, ClassNode classNode) {
+        for (MethodNode method : classNode.methods) {
+            AnnotationNode merged = Annotations.getVisible(method, MixinMerged.class);
+            if (merged != null && sessionId.equals(Annotations.<String>getValue(merged, "sessionId"))) {
+                throw new ClassFormatError(String.format("%s was already mixed in this session, found @MixinMerged on %s%s",
+                        classNode.name, method.name, method.desc));
+            }
+        }
     }
     
     boolean isApplied() {
@@ -422,10 +438,9 @@ final class TargetClassContext extends ClassContext implements ITargetClassConte
     }
     
     /**
-     * Run extensions before apply and clean up any global state in case this is a hotswap
+     * Run extensions before apply
      */
     private void preApply() {
-        this.getClassInfo().getMethodMapper().reset();
         this.extensions.preApply(this);
     }
 

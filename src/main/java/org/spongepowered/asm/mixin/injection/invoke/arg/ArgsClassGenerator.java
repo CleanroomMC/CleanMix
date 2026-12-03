@@ -24,6 +24,7 @@
  */
 package org.spongepowered.asm.mixin.injection.invoke.arg;
 
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -48,6 +49,8 @@ import org.spongepowered.asm.util.Constants;
 import org.spongepowered.asm.util.IConsumer;
 import org.spongepowered.asm.util.SignaturePrinter;
 import org.spongepowered.asm.util.asm.MethodVisitorEx;
+
+import com.google.common.hash.Hashing;
 
 /**
  * Class generator which creates subclasses of {@link Args} to be used by the
@@ -126,12 +129,6 @@ public final class ArgsClassGenerator implements IClassGenerator {
     private final IConsumer<ISyntheticClassInfo> registry;
 
     /**
-     * The next subclass number, classes generated in sequence eg.
-     * <tt>Args$1</tt>, <tt>Args$2</tt>, etc. 
-     */
-    private int nextIndex = 1;
-    
-    /**
      * Map of descriptors to generated class infos
      */
     private final Map<String, ArgsClassInfo> descToClass = new HashMap<String, ArgsClassInfo>();
@@ -175,13 +172,14 @@ public final class ArgsClassGenerator implements IClassGenerator {
         String voidDesc = Bytecode.changeDescriptorReturnType(desc, "V");
         ArgsClassInfo info = this.descToClass.get(voidDesc);
         if (info == null) {
-            String name = String.format("%s%d", ArgsClassGenerator.CLASS_NAME_BASE, this.nextIndex++);
+            String name = ArgsClassGenerator.CLASS_NAME_BASE + Hashing.sha256().hashString(voidDesc, StandardCharsets.UTF_8);
             ArgsClassGenerator.logger.debug("ArgsClassGenerator assigning {} for descriptor {}", name, voidDesc);
             info = new ArgsClassInfo(mixin, name, voidDesc);
             this.descToClass.put(voidDesc, info);
             this.nameToClass.put(name, info);
-            this.registry.accept(info);
         }
+        // Registered again on reuse
+        this.registry.accept(info);
         return info;
     }
     

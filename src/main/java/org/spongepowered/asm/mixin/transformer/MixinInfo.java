@@ -26,6 +26,7 @@ package org.spongepowered.asm.mixin.transformer;
 
 import java.io.IOException;
 import java.lang.annotation.Annotation;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -33,7 +34,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import org.spongepowered.asm.logging.Level;
 import org.spongepowered.asm.logging.ILogger;
@@ -835,6 +838,16 @@ class MixinInfo implements Comparable<MixinInfo>, IMixinInfo {
     private final String className;
 
     /**
+     * Identifier used in handler names, assigned when the config is prepared
+     */
+    private String handlerClassUID;
+
+    /**
+     * Identifier used in unique member names, computed on first use
+     */
+    private String uniqueClassUID;
+
+    /**
      * Mixin priority, read from the {@link Mixin} annotation on the mixin class
      */
     private final int priority;
@@ -849,6 +862,11 @@ class MixinInfo implements Comparable<MixinInfo>, IMixinInfo {
      * but not yet parsed in the current environment
      */
     private final transient List<DeclaredTarget> declaredTargets;
+
+    /**
+     * Internal names of the declared targets in sorted order, empty for a single target
+     */
+    private final List<String> sortedHandlerTargets;
 
     /**
      * Mixin targets, read from the {@link Mixin} annotation on the mixin class
@@ -966,11 +984,43 @@ class MixinInfo implements Comparable<MixinInfo>, IMixinInfo {
             this.priority = this.readPriority(this.pendingState.getClassNode());
             this.virtual = this.readPseudo(this.pendingState.getValidationClassNode());
             this.declaredTargets = this.readDeclaredTargets(this.pendingState.getValidationClassNode(), ignorePlugin);
+            this.sortedHandlerTargets = this.declaredTargets.size() < 2 ? Collections.emptyList()
+                    : this.declaredTargets.stream().map(target -> target.name.replace('.', '/')).distinct().sorted().collect(Collectors.toList());
         } catch (InvalidMixinException ex) {
             throw ex;
         } catch (Exception ex) {
             throw new InvalidMixinException(this, ex);
         }
+    }
+
+    String getHandlerClassUID() {
+        return this.handlerClassUID;
+    }
+
+    void setHandlerClassUID(String handlerClassUID) {
+        this.handlerClassUID = handlerClassUID;
+    }
+
+    String getUniqueClassUID() {
+        // Accessor proxies can request a name before config preparation finishes
+        if (this.uniqueClassUID == null) {
+            this.uniqueClassUID = UUID.nameUUIDFromBytes(this.className.getBytes(StandardCharsets.UTF_8)).toString().replace("-", "");
+        }
+        return this.uniqueClassUID;
+    }
+
+    boolean hasMultipleTargets() {
+        return this.sortedHandlerTargets.size() > 1;
+    }
+
+    int getHandlerTargetIndex(ClassInfo target) {
+        for (ClassInfo type = target; type != null; type = type.getSuperClass()) {
+            int index = Collections.binarySearch(this.sortedHandlerTargets, type.getName());
+            if (index >= 0) {
+                return index;
+            }
+        }
+        return 0;
     }
 
     void parseTargetsWithoutCheck() {
@@ -1532,6 +1582,22 @@ class MixinInfo implements Comparable<MixinInfo>, IMixinInfo {
                 pluginTimer.end();
             }
         }
+    }
+
+    /**
+     * Whether this mixin's config plugin does anything before or after applying it
+     */
+    boolean hasApplyHooks() {
+        return this.plugin.hasApplyHooks();
+    }
+
+    /**
+     * Records this mixin as applied to {@code transformedName} by output produced earlier, as {@link #postApply}
+     * does without the plugin
+     */
+    void replayApply(String transformedName) {
+        this.parent.postApply(transformedName, null);
+        this.info.addAppliedMixin(this);
     }
 
     /**

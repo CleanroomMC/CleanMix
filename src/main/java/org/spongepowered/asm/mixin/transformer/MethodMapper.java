@@ -24,11 +24,6 @@
  */
 package org.spongepowered.asm.mixin.transformer;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-
 import com.google.common.primitives.Chars;
 import org.spongepowered.asm.logging.ILogger;
 import org.objectweb.asm.tree.FieldNode;
@@ -39,7 +34,6 @@ import org.spongepowered.asm.mixin.injection.struct.InjectionInfo;
 import org.spongepowered.asm.mixin.transformer.ClassInfo.Method;
 import org.spongepowered.asm.mixin.transformer.MixinInfo.MixinMethodNode;
 import org.spongepowered.asm.service.MixinService;
-import org.spongepowered.asm.util.Counter;
 
 import com.google.common.base.Strings;
 import org.spongepowered.asm.util.asm.MethodNodeEx;
@@ -54,20 +48,7 @@ class MethodMapper {
      */
     private static final ILogger logger = MixinService.getService().getLogger("CleanMix");
     
-    private static final List<String> classes = new ArrayList<String>();
-    
-    /**
-     * Method descriptor to ID map, used to ensure that remappings are globally
-     * unique 
-     */
-    private static final Map<String, Counter> methods = new HashMap<String, Counter>();
-
     private final ClassInfo info;
-
-    /**
-     * Unique method and field indices for *this* class 
-     */
-    private int nextUniqueMethodIndex, nextUniqueFieldIndex;
 
     public MethodMapper(MixinEnvironment env, ClassInfo info) {
         this.info = info;
@@ -75,14 +56,6 @@ class MethodMapper {
     
     public ClassInfo getClassInfo() {
         return this.info;
-    }
-
-    /**
-     * Resets the counters to prepare for application, which can happen multiple times due to hotswap.
-     */
-    public void reset() {
-        this.nextUniqueMethodIndex = 0;
-        this.nextUniqueFieldIndex = 0;
     }
 
     /**
@@ -108,6 +81,9 @@ class MethodMapper {
         
         String handlerName = this.getHandlerName(mixin, (MixinMethodNode)handler);
         handler.name = method.conform(handlerName);
+        if (mixin.hasMultipleTargets()) {
+            method.setHandlerMixin(mixin);
+        }
     }
     
     /**
@@ -118,18 +94,23 @@ class MethodMapper {
      */
     public String getHandlerName(MixinInfo mixin, MixinMethodNode method) {
         String prefix = InjectionInfo.getInjectorPrefix(method.getInjectorAnnotation());
-        String classUID = MethodMapper.getClassUID(method.getOwner().getClassRef());
+        String classUID = mixin.getHandlerClassUID();
         String mod = MethodMapper.getMixinSourceId(mixin, "");
         String methodName = method.name;
         if (!mod.isEmpty()) {
             //It's common for mods to prefix their own handlers, let's account for that happening
             if (methodName.startsWith(mod) && methodName.length() > mod.length() + 1 && Chars.contains(new char[] {'_', '$'}, methodName.charAt(mod.length()))) {
-                methodName = methodName.substring(mod.length() + 1);
+                String shortName = methodName.substring(mod.length() + 1);
+                char alternateSeparator = methodName.charAt(mod.length()) == '_' ? '$' : '_';
+                String alternateName = mod + alternateSeparator + shortName;
+                if (mixin.getClassInfo().getMethods().stream().map(Method::getOriginalName)
+                        .noneMatch(name -> name.equals(shortName) || name.equals(alternateName))) {
+                    methodName = shortName;
+                }
             }
             mod += '$';
         }
-        String methodUID = MethodMapper.getMethodUID(methodName, method.desc, !method.isSurrogate());
-        return String.format("%s$%s%s$%s%s", prefix, classUID, methodUID, mod, methodName);
+        return String.format("%s$%s000$%s%s", prefix, classUID, mod, methodName);
     }
 
     /**
@@ -142,13 +123,14 @@ class MethodMapper {
      * @return Unique method name
      */
     public String getUniqueName(MixinInfo mixin, MethodNode method, String sessionId, boolean preservePrefix) {
-        String uniqueIndex = Integer.toHexString(this.nextUniqueMethodIndex++);
+        String uniqueId = mixin.getUniqueClassUID();
         String methodName = method.name;
         if (method instanceof MethodNodeEx) {
             String mod = MethodMapper.getMixinSourceId(mixin, "");
             if (!mod.isEmpty()) {
                 //It's rarer for mods to prefix their @Unique methods, but let's account for it anyway
                 if (methodName.startsWith(mod) && methodName.length() > mod.length() + 1 && Chars.contains(new char[] {'_', '$'}, methodName.charAt(mod.length()))) {
+                    uniqueId += methodName.charAt(mod.length()) == '_' ? 'u' : 's';
                     methodName = methodName.substring(mod.length() + 1);
                 }
                 if (preservePrefix) {
@@ -159,7 +141,7 @@ class MethodMapper {
             }
         }
         String pattern = preservePrefix ? "%2$s_$md$%1$s$%3$s" : "md%s$%s$%s";
-        return String.format(pattern, sessionId.substring(30), methodName, uniqueIndex);
+        return String.format(pattern, sessionId.substring(sessionId.length() - 6), methodName, uniqueId);
     }
 
     /**
@@ -170,8 +152,8 @@ class MethodMapper {
      * @return Unique field name
      */
     public String getUniqueName(MixinInfo mixin, FieldNode field, String sessionId) {
-        String uniqueIndex = Integer.toHexString(this.nextUniqueFieldIndex++);
-        return String.format("fd%s$%s%s$%s", sessionId.substring(30), MethodMapper.getMixinSourceId(mixin, "$"), field.name, uniqueIndex);
+        return String.format("fd%s$%s%s$%s", sessionId.substring(sessionId.length() - 6), MethodMapper.getMixinSourceId(mixin, "$"), field.name,
+                mixin.getUniqueClassUID());
     }
 
     /**
@@ -196,54 +178,53 @@ class MethodMapper {
     }
 
     /**
+     * Resolve a conformed handler name for one target of a multi-target mixin,
+     * by writing the target's index over the zeroes which follow the class UID
+     * 
+     * @param mixin mixin which declares the handler
+     * @param conformedName name shared by all targets
+     * @param target target being applied to
+     * @param superCall true to resolve against the target's superclass
+     * @return handler name in the target
+     */
+    static String getTargetHandlerName(MixinInfo mixin, String conformedName, ClassInfo target, boolean superCall) {
+        if (superCall && target != null) {
+            target = target.getSuperClass();
+        }
+        int index = mixin.getHandlerTargetIndex(target);
+        if (index == 0) {
+            return conformedName;
+        }
+        String classUID = mixin.getHandlerClassUID();
+        int start = conformedName.indexOf(classUID) + classUID.length();
+        return conformedName.substring(0, start) + Strings.padStart(Integer.toHexString(index), 3, '0') + conformedName.substring(start + 3);
+    }
+
+    /**
      * Get a unique identifier for a class
      * 
-     * @param classRef Class name (binary)
+     * @param hash Hash of the class name
+     * @param collisionIndex Number of earlier classes with the same hash
      * @return unique identifier
      */
-    private static String getClassUID(String classRef) {
-        int index = MethodMapper.classes.indexOf(classRef);
-        if (index < 0) {
-            index = MethodMapper.classes.size();
-            MethodMapper.classes.add(classRef);
-        }
-        return MethodMapper.finagle(index);
+    static String getClassUID(int hash, int collisionIndex) {
+        String uid = MethodMapper.encodeClassUID(hash);
+        return collisionIndex == 0 ? uid : uid + 'z' + MethodMapper.encodeClassUID(collisionIndex);
     }
 
     /**
-     * Get a unique identifier for a method
+     * Encode a value as eight letters
      * 
-     * @param name method name
-     * @param desc method descriptor
-     * @param increment true to incrememnt the id if it already exists
-     * @return unique identifier
+     * @param value value to encode
+     * @return encoded string
      */
-    private static String getMethodUID(String name, String desc, boolean increment) {
-        String descriptor = String.format("%s%s", name, desc);
-        Counter id = MethodMapper.methods.get(descriptor);
-        if (id == null) {
-            id = new Counter();
-            MethodMapper.methods.put(descriptor, id);
-        } else if (increment) {
-            id.value++;
+    private static String encodeClassUID(int value) {
+        char[] uid = new char[8];
+        for (int index = uid.length - 1; index >= 0; index--) {
+            uid[index] = (char)('a' + (value & 0xf));
+            value >>>= 4;
         }
-        return String.format("%03x", id.value);
-    }
-
-    /**
-     * Finagle a string from an index thingummy, for science, you monster
-     * 
-     * @param index a positive number
-     * @return unique identifier string of some kind
-     */
-    private static String finagle(int index) {
-        String hex = Integer.toHexString(index);
-        StringBuilder sb = new StringBuilder();
-        for (int pos = 0; pos < hex.length(); pos++) {
-            char c = hex.charAt(pos);
-            sb.append(c += c < 0x3A ? 0x31 : 0x0A);
-        }
-        return Strings.padStart(sb.toString(), 3, 'z');
+        return new String(uid);
     }
 
 }

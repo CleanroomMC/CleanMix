@@ -299,11 +299,21 @@ public final class MixinTransformer extends TreeTransformer implements IMixinTra
         return this.generator.generateClass(environment, name, classNode);
     }
 
+    @Override
+    public List<String> takeReplayable(String name) {
+        return this.processor.takeReplayable(name);
+    }
+
+    @Override
+    public synchronized boolean replayMixins(MixinEnvironment environment, String name, List<String> mixins) {
+        return this.processor.replayMixins(environment, name, mixins);
+    }
+
     /**
      * @see ICleanMixinTransformer#refresh()
      */
     @Override
-    public void refresh() {
+    public synchronized void refresh() {
         this.processor.refresh();
     }
 

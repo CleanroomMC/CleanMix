@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.spongepowered.asm.logging.Level;
 import org.objectweb.asm.ClassReader;
@@ -45,6 +46,7 @@ import org.spongepowered.asm.mixin.transformer.throwables.MixinReloadException;
 import org.spongepowered.asm.service.IMixinService;
 import org.spongepowered.asm.service.MixinService;
 import org.spongepowered.asm.service.ServiceNotAvailableError;
+import org.spongepowered.asm.service.clean.ICleanMixinService;
 import org.spongepowered.asm.transformers.MixinClassReader;
 import org.spongepowered.asm.util.asm.ASM;
 
@@ -63,7 +65,7 @@ public class MixinAgent implements IHotSwap {
         @Override
         public byte[] transform(ClassLoader loader, String className, Class<?> classBeingRedefined, ProtectionDomain domain, byte[] classfileBuffer)
                 throws IllegalClassFormatException {
-            if (classBeingRedefined == null) {
+            if (classBeingRedefined == null || MixinAgent.this.reapplying.contains(className)) {
                 return null;
             }
             
@@ -81,7 +83,7 @@ public class MixinAgent implements IHotSwap {
             
             try {
                 MixinAgent.log(Level.INFO, "Redefining class {}", className);
-                return MixinAgent.this.classTransformer.transformClassBytes(null, className.replace('/', '.'), classfileBuffer);
+                return MixinAgent.this.transform(className.replace('/', '.'), classfileBuffer);
             } catch (Throwable th) {
                 MixinAgent.log(Level.ERROR, "Error while re-transforming class {}", className, th);
                 return MixinAgent.ERROR_BYTECODE;
@@ -129,7 +131,9 @@ public class MixinAgent implements IHotSwap {
                 MixinAgent.log(Level.DEBUG, "Re-transforming target class {}", targetName);
                 try {
                     Class<?> targetClass = service.getClassProvider().findClass(targetName, false);
-                    targetBytecode = MixinAgent.this.classTransformer.transformClassBytes(null, targetName, targetBytecode);
+                    byte[] redefined = MixinAgent.this.redefine(targetName, null);
+                    targetBytecode = redefined != null ? redefined : MixinAgent.this.classTransformer.transformClassBytes(null, targetName,
+                            targetBytecode);
                     definitions.add(new ClassDefinition(targetClass, targetBytecode));
                 } catch (ClassNotFoundException ex) {
                     throw new MixinApplyError("Could not find loaded target class " + targetName, ex);
@@ -137,10 +141,16 @@ public class MixinAgent implements IHotSwap {
             }
 
             if (!definitions.isEmpty()) {
+                // The definitions holds their mixins already and the transformer passes them through
+                for (ClassDefinition definition : definitions) {
+                    MixinAgent.this.reapplying.add(definition.getDefinitionClass().getName().replace('.', '/'));
+                }
                 try {
                     MixinAgent.instrumentation.redefineClasses(definitions.toArray(new ClassDefinition[0]));
                 } catch (ClassNotFoundException | UnmodifiableClassException ex) {
                     throw new MixinApplyError("Could not redefine mixin target classes", ex);
+                } finally {
+                    MixinAgent.this.reapplying.clear();
                 }
             }
         }
@@ -174,6 +184,11 @@ public class MixinAgent implements IHotSwap {
     final IMixinTransformer classTransformer;
 
     /**
+     * Internal names of the classes this agent is redefining with their mixins already applied
+     */
+    private final Set<String> reapplying = ConcurrentHashMap.newKeySet();
+
+    /**
      * Constructs an agent from a class transformer in which it will use to
      * transform mixin's target class.
      *
@@ -186,6 +201,19 @@ public class MixinAgent implements IHotSwap {
         if (MixinAgent.instrumentation != null) {
             this.initTransformer();
         }
+    }
+
+    byte[] transform(String name, byte[] bytes) {
+        byte[] redefined = this.redefine(name, bytes);
+        return redefined != null ? redefined : this.classTransformer.transformClassBytes(null, name, bytes);
+    }
+
+    /**
+     * The service's own pipeline for a redefined class, or null when the service has none.
+     */
+    byte[] redefine(String name, byte[] bytes) {
+        IMixinService service = MixinService.getService();
+        return service instanceof ICleanMixinService ? ((ICleanMixinService)service).redefineClass(name, bytes) : null;
     }
 
     private void initTransformer() {

@@ -203,7 +203,7 @@ final class InnerClassGenerator implements IClassGenerator {
             if (this.ownerName.equals(owner)) {
                 Method method = this.owner.getClassInfo().findMethod(name, desc, ClassInfo.INCLUDE_ALL);
                 if (method != null) {
-                    return method.getName();
+                    return method.getName(this.targetClassInfo, false);
                 }
             }
             return super.mapMethodName(owner, name, desc);

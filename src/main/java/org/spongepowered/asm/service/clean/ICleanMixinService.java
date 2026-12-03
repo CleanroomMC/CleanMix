@@ -64,6 +64,25 @@ public interface ICleanMixinService {
     void acceptPhaseTransitioner(Consumer<MixinEnvironment.Phase> transitioner);
 
     /**
+     * @return the mixin session ID, ending in six hexadecimal digits, or null to use a random UUID
+     */
+    default String getMixinSessionId() {
+        return null;
+    }
+
+    /**
+     * Transforms a class the hot swap agent redefines through the platform's own steps, including those around Mixin.
+     *
+     * @param name a binary name
+     * @param bytes the class as the debugger supplies it, or null to read it again from its source because its mixins
+     *      changed
+     * @return the bytes to define, or null to have the agent apply mixins alone
+     */
+    default byte[] redefineClass(String name, byte[] bytes) {
+        return null;
+    }
+
+    /**
      * Get the interner CleanMix passes long-lived, heavily duplicated strings
      * from the specified source through. Called once per source, the result
      * is kept and must be thread-safe. The default does not intern.

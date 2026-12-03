@@ -253,9 +253,7 @@ class MixinPreProcessorStandard {
     /**
      * Run the conform pass using the mixin's own class info,
      * for callers with no target class to hand.
-     * Handler names are computed from the declaring mixin and the handler method only.
-     * See {@link MethodMapper#getHandlerName}.
-     * The class info which owns the method mapper makes no difference to the name.
+     * The shared name is used for inheritance. Attachment resolves the target index.
      *
      * @return this preprocessor
      */
@@ -386,7 +384,12 @@ class MixinPreProcessorStandard {
     }
 
     protected boolean attachInjectorMethod(MixinTargetContext context, MixinMethodNode mixinMethod) {
-        return mixinMethod.isInjector();
+        if (!mixinMethod.isInjector()) {
+            return false;
+        }
+        Method method = this.mixin.getClassInfo().findMethod(mixinMethod, ClassInfo.INCLUDE_ALL);
+        mixinMethod.name = method.getName(context.getTargetClassInfo(), false);
+        return true;
     }
 
     protected boolean attachAccessorMethod(MixinTargetContext context, MixinMethodNode mixinMethod) {
@@ -547,13 +550,14 @@ class MixinPreProcessorStandard {
         }
 
         MethodNode target = context.findMethod(mixinMethod, null);
-        if (target == null && !synthetic) {
+        boolean renameable = Bytecode.getVisibility(mixinMethod).isLessThan(Visibility.PUBLIC);
+        if (target == null && !synthetic && !(renameable && this.mixin.hasMultipleTargets())) {
             return false;
         }
         
         String type = synthetic ? "synthetic" : "@Unique";
         
-        if (Bytecode.getVisibility(mixinMethod).ordinal() < Visibility.PUBLIC.ordinal()) {
+        if (renameable) {
             if (method.isConformed()) {
                 mixinMethod.name = method.getName();
             } else {
@@ -609,7 +613,8 @@ class MixinPreProcessorStandard {
         
         Method parentMethod = this.mixin.getClassInfo().findMethodInHierarchy(mixinMethod, SearchType.SUPER_CLASSES_ONLY);
         if (parentMethod != null && parentMethod.isRenamed()) {
-            mixinMethod.name = method.renameTo(parentMethod.getName());
+            method.inheritName(parentMethod);
+            mixinMethod.name = method.getName(context.getTargetClassInfo(), false);
         }
         
         MethodNode target = context.findMethod(mixinMethod, null);
@@ -640,6 +645,15 @@ class MixinPreProcessorStandard {
             }
             
             FieldNode target = context.findField(mixinField, shadow);
+            if (field.isUnique() && Bytecode.getVisibility(mixinField).isLessThan(Visibility.PUBLIC)
+                    && (target != null || this.mixin.hasMultipleTargets())) {
+                String uniqueName = context.getUniqueName(mixinField);
+                MixinPreProcessorStandard.logger.log(this.mixin.getLoggingLevel(), "Renaming @Unique field {}{} to {} in {}",
+                        mixinField.name, mixinField.desc, uniqueName, this.mixin);
+                mixinField.name = field.renameTo(uniqueName);
+                context.addMixinField(mixinField);
+                continue;
+            }
             if (target == null) {
                 if (shadow == null) {
                     context.addMixinField(mixinField);
@@ -656,15 +670,6 @@ class MixinPreProcessorStandard {
             }
             
             if (field.isUnique()) {
-                if (Bytecode.getVisibility(mixinField).isLessThan(Visibility.PUBLIC)) {
-                    String uniqueName = context.getUniqueName(mixinField);
-                    MixinPreProcessorStandard.logger.log(this.mixin.getLoggingLevel(), "Renaming @Unique field {}{} to {} in {}",
-                            mixinField.name, mixinField.desc, uniqueName, this.mixin);
-                    mixinField.name = field.renameTo(uniqueName);
-                    context.addMixinField(mixinField);
-                    continue;
-                }
-
                 if (this.strictUnique) {
                     throw new InvalidMixinException(this.mixin, String.format("Field conflict, @Unique field %s in %s cannot overwrite %s%s in %s",
                             mixinField.name, this.mixin, target.name, target.desc, context.getTarget()));
@@ -759,6 +764,7 @@ class MixinPreProcessorStandard {
      * accesses in the mixin
      */
     protected void transform(MixinTargetContext context) {
+        ClassInfo target = context.getTargetClassInfo();
         IActivity methodActivity = this.activities.begin("method");
         for (MethodNode mixinMethod : this.classNode.methods) {
             methodActivity.next("Method %s", mixinMethod);
@@ -766,11 +772,14 @@ class MixinPreProcessorStandard {
                 AbstractInsnNode insn = iter.next();
                 IActivity activity = this.activities.begin(Bytecode.getOpcodeName(insn));
                 if (insn instanceof MethodInsnNode) {
-                    this.transformMethod((MethodInsnNode)insn);
+                    this.transformMemberReference(target, new MemberRef.Method((MethodInsnNode)insn));
                 } else if (insn instanceof FieldInsnNode) {
-                    this.transformField((FieldInsnNode)insn);
+                    this.transformMemberReference(target, new MemberRef.Field((FieldInsnNode)insn));
                 } else if (insn instanceof InvokeDynamicInsnNode) {
-                    this.transformInvokeDynamic((InvokeDynamicInsnNode)insn);
+                    this.transformInvokeDynamic(target, (InvokeDynamicInsnNode)insn);
+                } else if (insn instanceof LdcInsnNode && ((LdcInsnNode)insn).cst instanceof Handle) {
+                    LdcInsnNode ldc = (LdcInsnNode)insn;
+                    ldc.cst = this.transformHandle(target, (Handle)ldc.cst);
                 }
                 activity.end();
             }
@@ -778,19 +787,15 @@ class MixinPreProcessorStandard {
         methodActivity.end();
     }
 
-    protected void transformInvokeDynamic(InvokeDynamicInsnNode invokeDynamicNode) {
+    protected void transformInvokeDynamic(ClassInfo target, InvokeDynamicInsnNode invokeDynamicNode) {
         IActivity activity = this.activities.begin("%s%s", invokeDynamicNode.name, invokeDynamicNode.desc);
         Section metaTimer = this.profiler.begin("meta");
 
-        MemberRef.Handle ref = new MemberRef.Handle(invokeDynamicNode.bsm);
-        transformMemberReference(ref);
-        invokeDynamicNode.bsm = ref.getMethodHandle();
+        invokeDynamicNode.bsm = this.transformHandle(target, invokeDynamicNode.bsm);
 
         for (int i = 0; i < invokeDynamicNode.bsmArgs.length; i++) {
             if (invokeDynamicNode.bsmArgs[i] instanceof Handle) {
-                ref = new MemberRef.Handle((Handle) invokeDynamicNode.bsmArgs[i]);
-                transformMemberReference(ref);
-                invokeDynamicNode.bsmArgs[i] = ref.getMethodHandle();
+                invokeDynamicNode.bsmArgs[i] = this.transformHandle(target, (Handle)invokeDynamicNode.bsmArgs[i]);
             }
         }
 
@@ -798,17 +803,13 @@ class MixinPreProcessorStandard {
         activity.end();
     }
 
-    protected void transformMethod(MethodInsnNode methodNode) {
-        MemberRef.Method ref = new MemberRef.Method(methodNode);
-        transformMemberReference(ref);
+    private Handle transformHandle(ClassInfo target, Handle handle) {
+        MemberRef.Handle ref = new MemberRef.Handle(handle);
+        this.transformMemberReference(target, ref);
+        return ref.getMethodHandle();
     }
 
-    protected void transformField(FieldInsnNode fieldNode) {
-        MemberRef.Field ref = new MemberRef.Field(fieldNode);
-        transformMemberReference(ref);
-    }
-
-    protected void transformMemberReference(MemberRef ref) {
+    protected void transformMemberReference(ClassInfo target, MemberRef ref) {
         if (!ClassInfo.isMixin(ref.getOwner())) {
             // No need to transform anything
             return;
@@ -837,7 +838,8 @@ class MixinPreProcessorStandard {
 
         metaTimer.end();
         if (member != null && member.isRenamed()) {
-            ref.setName(member.getName());
+            boolean superCall = ref.getOpcode() == Opcodes.INVOKESPECIAL && ref.getOwner().equals(this.classNode.superName);
+            ref.setName(member instanceof Method ? ((Method)member).getName(target, superCall) : member.getName());
         }
         activity.end();
     }

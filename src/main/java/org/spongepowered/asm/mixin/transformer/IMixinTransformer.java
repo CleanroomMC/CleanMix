@@ -148,4 +148,30 @@ public interface IMixinTransformer {
      */
     public abstract IExtensionRegistry getExtensions();
 
+    /**
+     * The mixins the last apply to a class applied, in order, when its output can stand for applying them again. A
+     * platform that keeps output across launches stores this with it. The record is removed once taken.
+     *
+     * @param name Class transformed name
+     * @return empty when no mixin applied. Null when the service gives no session ID, when no transform ran since the
+     *      last take, or when the output can't stand for the apply, because the apply reported an error, used a
+     *      synthetic class, or ran a config plugin's preApply or postApply
+     */
+    public default List<String> takeReplayable(String name) {
+        return null;
+    }
+
+    /**
+     * Stands output an earlier apply produced in for applying {@code mixins} to a class, when the mixins that apply
+     * now, asking each config's plugin, are the same. The class is marked handled and the mixins applied.
+     *
+     * @param environment Current environment
+     * @param name Class transformed name
+     * @param mixins What {@link #takeReplayable} gave when the output was produced
+     * @return whether the output stands, else the class has to be transformed
+     */
+    public default boolean replayMixins(MixinEnvironment environment, String name, List<String> mixins) {
+        return false;
+    }
+
 }

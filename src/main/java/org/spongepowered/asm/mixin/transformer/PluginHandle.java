@@ -29,7 +29,10 @@ import java.lang.reflect.Method;
 import java.util.List;
 
 import org.spongepowered.asm.logging.ILogger;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.tree.AbstractInsnNode;
 import org.objectweb.asm.tree.ClassNode;
+import org.objectweb.asm.tree.MethodNode;
 import org.spongepowered.asm.mixin.extensibility.IMixinConfigPlugin;
 import org.spongepowered.asm.mixin.extensibility.IMixinInfo;
 import org.spongepowered.asm.mixin.throwables.CompanionPluginError;
@@ -43,6 +46,11 @@ import com.google.common.base.Strings;
  */
 class PluginHandle {
     
+    /**
+     * Descriptor of preApply and postApply
+     */
+    private static final String APPLY_DESC = "(Ljava/lang/String;Lorg/objectweb/asm/tree/ClassNode;Ljava/lang/String;Lorg/spongepowered/asm/mixin/extensibility/IMixinInfo;)V";
+
     private static final ILogger logger = MixinService.getService().getLogger("CleanMix");
 
     /**
@@ -74,6 +82,11 @@ class PluginHandle {
      * @see #findLegacyApply(Class, String)
      */
     private final Method mdPreApply, mdPostApply;
+
+    /**
+     * Whether preApply or postApply does anything, null until asked
+     */
+    private Boolean applyHooks;
 
     PluginHandle(MixinConfig parent, IMixinService service, String pluginClassName) {
         IMixinConfigPlugin plugin = null;
@@ -137,6 +150,40 @@ class PluginHandle {
     
     boolean isAvailable() {
         return this.plugin != null;
+    }
+
+    /**
+     * Whether preApply or postApply has a body that does anything. An override that only returns has none.
+     */
+    synchronized boolean hasApplyHooks() {
+        if (this.applyHooks == null) {
+            this.applyHooks = this.plugin != null && (this.mdPreApply != null || this.mdPostApply != null
+                    || PluginHandle.hasBody(this.plugin.getClass(), "preApply") || PluginHandle.hasBody(this.plugin.getClass(), "postApply"));
+        }
+        return this.applyHooks;
+    }
+
+    private static boolean hasBody(Class<?> pluginClass, String applyName) {
+        try {
+            Class<?> owner = pluginClass.getMethod(applyName, String.class, ClassNode.class, String.class, IMixinInfo.class).getDeclaringClass();
+            if (owner == IMixinConfigPlugin.class) {
+                return false;
+            }
+            ClassNode node = MixinService.getService().getBytecodeProvider().getClassNode(owner.getName().replace('.', '/'), false);
+            for (MethodNode method : node.methods) {
+                if (method.name.equals(applyName) && method.desc.equals(PluginHandle.APPLY_DESC)) {
+                    for (AbstractInsnNode insn : method.instructions) {
+                        if (insn.getOpcode() >= 0 && insn.getOpcode() != Opcodes.RETURN) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+        } catch (Exception ex) {
+            PluginHandle.logger.debug("Could not read {} of {}, so it is taken to do something", applyName, pluginClass.getName(), ex);
+        }
+        return true;
     }
 
     void onLoad(String mixinPackage) {

@@ -65,6 +65,7 @@ import org.spongepowered.asm.service.IMixinAuditTrail;
 import org.spongepowered.asm.service.IMixinService;
 import org.spongepowered.asm.service.MixinInternalNote;
 import org.spongepowered.asm.service.MixinService;
+import org.spongepowered.asm.service.clean.ICleanMixinService;
 import org.spongepowered.asm.util.Annotations;
 import org.spongepowered.asm.util.PrettyPrinter;
 import org.spongepowered.asm.util.ReEntranceLock;
@@ -159,6 +160,10 @@ public class MixinProcessor {
     private final List<MixinConfig> configs = new ArrayList<MixinConfig>();
     private final Map<String, List<MixinConfig>> configsByTarget = new HashMap<>();
     private final Map<String, MixinConfig> configsByPackage = new HashMap<>();
+    /**
+     * Number of mixin classes seen per class name hash
+     */
+    private final Map<Integer, Integer> handlerClassCounts = new HashMap<>();
     
     /**
      * Re-entrance detector
@@ -170,7 +175,12 @@ public class MixinProcessor {
      * to prevent them being applied at compile time by people trying to
      * circumvent mixin application
      */
-    private final String sessionId = UUID.randomUUID().toString();
+    private final String sessionId;
+
+    /**
+     * Whether the service keeps output across launches, which a stable session ID shows
+     */
+    private final boolean keepsOutput;
     
     /**
      * Processor extensions
@@ -210,6 +220,16 @@ public class MixinProcessor {
     private boolean reapplyingMixins;
 
     /**
+     * Mixins applied to each target whose output can stand for applying them again, until taken
+     */
+    private final Map<String, List<String>> replayable = new HashMap<>();
+
+    /**
+     * Targets an apply error was reported for while their mixins applied
+     */
+    private final Set<String> failedTargets = new HashSet<>();
+
+    /**
      * Guard against recursive config preparation
      */
     private boolean preparing = false;
@@ -219,6 +239,12 @@ public class MixinProcessor {
      */
     MixinProcessor(MixinEnvironment environment, Extensions extensions, IHotSwap hotSwapper, MixinCoprocessorNestHost nestHostCoprocessor) {
         this.lock = this.service.getReEntranceLock();
+        String sessionId = this.service instanceof ICleanMixinService ? ((ICleanMixinService)this.service).getMixinSessionId() : null;
+        if (sessionId != null && !sessionId.matches("(?s).*[0-9a-fA-F]{6}")) {
+            throw new IllegalArgumentException("Mixin session ID must end in six hexadecimal digits");
+        }
+        this.sessionId = sessionId != null ? sessionId : UUID.randomUUID().toString();
+        this.keepsOutput = sessionId != null;
         
         this.extensions = extensions;
         this.hotSwapper = hotSwapper;
@@ -283,9 +309,11 @@ public class MixinProcessor {
         }
         
         boolean transformed = false;
+        boolean completed = false;
+        int synthetic = this.syntheticRequests();
+        SortedSet<MixinInfo> mixins = new TreeSet<MixinInfo>();
         
         try {
-            SortedSet<MixinInfo> mixins = new TreeSet<MixinInfo>();
             for (MixinConfig config : this.configsByTarget.getOrDefault(name, Collections.emptyList())) {
                 if (config.hasMixinsFor(name)) {
                     // Get and sort mixins for the class
@@ -315,6 +343,7 @@ public class MixinProcessor {
                     this.auditTrail.onPostProcess(name);
                 }
                 this.extensions.export(environment, name, false, targetClassNode);
+                completed = true;
                 return transformed;
             }
 
@@ -325,6 +354,7 @@ public class MixinProcessor {
                 ClassInfo targetInfo = ClassInfo.fromClassNode(targetClassNode);
                 if (targetInfo.hasSuperClass(InjectionPoint.class) || targetInfo.hasSuperClass(ITargetSelectorDynamic.class)
                         || targetInfo.hasSuperClass(IExtension.class)) {
+                    completed = true;
                     return transformed;
                 }
                 
@@ -369,16 +399,93 @@ public class MixinProcessor {
                     this.extensions.export(environment, name, false, targetClassNode);
                 }
             }
+            completed = true;
         } catch (MixinTransformerError er) {
             throw er;
         } catch (Throwable th) {
             this.dumpClassOnFailure(name, targetClassNode, environment);
             throw new MixinTransformerError("An unexpected critical error was encountered", th);
         } finally {
+            boolean failed = this.failedTargets.remove(name);
+            if (this.keepsOutput && completed && !failed && this.hotSwapper == null && this.syntheticRequests() == synthetic) {
+                this.recordReplayable(name, mixins);
+            }
             this.lock.pop();
             mixinTimer.end();
         }
         return transformed;
+    }
+
+    private int syntheticRequests() {
+        return ((SyntheticClassRegistry)this.extensions.getSyntheticClassRegistry()).requests();
+    }
+
+    private void recordReplayable(String name, SortedSet<MixinInfo> mixins) {
+        List<String> names = new ArrayList<String>(mixins.size());
+        for (MixinInfo mixin : mixins) {
+            if (mixin.hasApplyHooks()) {
+                return;
+            }
+            names.add(mixin.getClassName());
+        }
+        this.replayable.put(name, names);
+    }
+
+    /**
+     * The mixins the last apply to {@code name} applied, in order, when its output can stand for applying them again.
+     * The record is removed once taken.
+     *
+     * @return empty when no mixin applied. Null when the service gives no session ID, when no transform ran since the
+     *      last take, or when the output can't stand for the apply, because the apply reported an error, used a
+     *      synthetic class, or ran a plugin's preApply or postApply
+     */
+    synchronized List<String> takeReplayable(String name) {
+        return this.replayable.remove(name);
+    }
+
+    /**
+     * Stands output an earlier apply produced in for applying {@code mixins} to {@code name}, when the mixins that
+     * apply now, asking each config's plugin, are the same. Targets are marked handled and mixins applied, and no
+     * plugin's preApply or postApply runs.
+     *
+     * @return whether the mixins that apply now are {@code mixins}
+     */
+    synchronized boolean replayMixins(MixinEnvironment environment, String name, List<String> mixins) {
+        // Hotswap agent needs original bytes, which only an apply registers
+        if (name == null || this.errorState || this.hotSwapper != null) {
+            return false;
+        }
+        boolean locked = this.lockAndPrepare(environment, name);
+        try {
+            if (locked) {
+                return false;
+            }
+            SortedSet<MixinInfo> selected = new TreeSet<MixinInfo>();
+            for (MixinConfig config : this.configsByTarget.getOrDefault(name, Collections.emptyList())) {
+                if (config.hasMixinsFor(name)) {
+                    for (MixinInfo mixin : config.getMixinsFor(name)) {
+                        if (mixin.shouldApplyMixin(name)) {
+                            selected.add(mixin);
+                        }
+                    }
+                }
+            }
+            if (selected.size() != mixins.size()) {
+                return false;
+            }
+            Iterator<String> recorded = mixins.iterator();
+            for (MixinInfo mixin : selected) {
+                if (!mixin.getClassName().equals(recorded.next()) || mixin.hasApplyHooks()) {
+                    return false;
+                }
+            }
+            for (MixinInfo mixin : selected) {
+                mixin.replayApply(name);
+            }
+            return true;
+        } finally {
+            this.lock.pop();
+        }
     }
 
     synchronized boolean couldTransformClass(MixinEnvironment environment, String name) {
@@ -651,7 +758,7 @@ public class MixinProcessor {
 
         for (MixinConfig config : batch) {
             try {
-                config.postInitialise(this.extensions);
+                config.preparePluginMixins(this.extensions);
             } catch (InvalidMixinException ex) {
                 if (!this.handleMixinPrepareError(config, ex, environment)) {
                     failed.add(config);
@@ -665,6 +772,20 @@ public class MixinProcessor {
         batch.removeAll(failed);
 
         if (!batch.isEmpty()) {
+            List<MixinInfo> mixins = new ArrayList<>();
+            for (MixinConfig config : batch) {
+                mixins.addAll(config.getMixins());
+            }
+            // Existing mixins keep their IDs when later configs are prepared.
+            mixins.sort(Comparator.comparing(MixinInfo::getClassName));
+            for (MixinInfo mixin : mixins) {
+                int hash = mixin.getClassName().hashCode();
+                int collisionIndex = this.handlerClassCounts.merge(hash, 1, Integer::sum) - 1;
+                mixin.setHandlerClassUID(MethodMapper.getClassUID(hash, collisionIndex));
+            }
+            for (MixinConfig config : batch) {
+                config.postInitialise();
+            }
             this.configs.addAll(batch);
             Collections.sort(this.configs);
             this.configsByTarget.clear();
@@ -697,6 +818,7 @@ public class MixinProcessor {
         if (this.reapplyingMixins) {
             throw new MixinApplyError("Error reapplying mixins to " + targetClass, ex);
         }
+        this.failedTargets.add(targetClass);
         this.handleMixinError(targetClass, ex, environment, ErrorPhase.APPLY);
     }
 

@@ -143,8 +143,11 @@ public abstract class AbstractMixinServiceLaunchWrapper extends MixinServiceAbst
     public void init() {
         GlobalProperties.<List<String>>get(Blackboard.TWEAK_CLASSES_KEY).add(STATE_TWEAKER);
         if (isDevelopment()) {
-            MixinEnvironment environment = MixinEnvironment.getDefaultEnvironment();
-            environment.getRemappers().add(new Srg2McpRemapper(environment));
+            MixinEnvironment.Phase[] phases = { MixinEnvironment.Phase.PREINIT, MixinEnvironment.Phase.INIT, MixinEnvironment.Phase.DEFAULT };
+            for (MixinEnvironment.Phase phase : phases) {
+                MixinEnvironment environment = MixinEnvironment.getEnvironment(phase);
+                environment.getRemappers().add(new Srg2McpRemapper(environment));
+            }
         }
     }
 

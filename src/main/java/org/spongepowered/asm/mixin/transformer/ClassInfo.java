@@ -315,9 +315,16 @@ public final class ClassInfo {
 
             final String desc;
 
-            Current(String name, String desc) {
+            /**
+             * Declaring mixin of an injector handler whose name differs per
+             * target, otherwise null. Held here as only renamed members need it
+             */
+            final MixinInfo handlerMixin;
+
+            Current(String name, String desc, MixinInfo handlerMixin) {
                 this.name = name;
                 this.desc = desc;
+                this.handlerMixin = handlerMixin;
             }
 
         }
@@ -385,6 +392,16 @@ public final class ClassInfo {
             return this.current != null ? this.current.desc : this.memberDesc;
         }
         
+        final MixinInfo getHandlerMixin() {
+            return this.current != null ? this.current.handlerMixin : null;
+        }
+
+        final void setHandlerMixin(MixinInfo handlerMixin) {
+            if (this.current != null) {
+                this.current = new Current(this.current.name, this.current.desc, handlerMixin);
+            }
+        }
+
         final boolean hasFlag(int flag) {
             return (this.flags & flag) != 0;
         }
@@ -473,7 +490,7 @@ public final class ClassInfo {
         public String renameTo(String name) {
             if (!Objects.equals(name, this.getName())) {
                 String desc = this.getDesc();
-                this.current = this.memberName.equals(name) && this.memberDesc.equals(desc) ? null : new Current(name, desc);
+                this.current = this.memberName.equals(name) && this.memberDesc.equals(desc) ? null : new Current(name, desc, null);
             }
             return name;
         }
@@ -481,7 +498,7 @@ public final class ClassInfo {
         public String remapTo(String desc) {
             if (!Objects.equals(desc, this.getDesc())) {
                 String name = this.getName();
-                this.current = this.memberName.equals(name) && this.memberDesc.equals(desc) ? null : new Current(name, desc);
+                this.current = this.memberName.equals(name) && this.memberDesc.equals(desc) ? null : new Current(name, desc, this.getHandlerMixin());
             }
             return desc;
         }
@@ -599,6 +616,16 @@ public final class ClassInfo {
         
         public boolean isConformed() {
             return this.hasFlag(Member.CONFORMED);
+        }
+
+        String getName(ClassInfo target, boolean superCall) {
+            MixinInfo handlerMixin = this.getHandlerMixin();
+            return handlerMixin != null ? MethodMapper.getTargetHandlerName(handlerMixin, this.getName(), target, superCall) : this.getName();
+        }
+
+        void inheritName(Method parent) {
+            this.renameTo(parent.getName());
+            this.setHandlerMixin(parent.getHandlerMixin());
         }
         
         @Override

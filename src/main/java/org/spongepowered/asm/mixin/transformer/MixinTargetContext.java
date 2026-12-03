@@ -598,7 +598,7 @@ public class MixinTargetContext extends ClassContext implements IMixinContext {
             methodRef.setOwner(this.getTarget().getClassRef());
             Method md = this.getClassInfo().findMethod(methodRef.getName(), methodRef.getDesc(), ClassInfo.INCLUDE_ALL);
             if (md != null && md.isRenamed() && md.getOriginalName().equals(methodRef.getName()) && (md.isSynthetic() || md.isConformed())) {
-                methodRef.setName(md.getName());
+                methodRef.setName(md.getName(this.targetClassInfo, false));
             }
             this.upgradeMethodRef(method, methodRef, md);
         } else if (this.innerClasses.containsKey(methodRef.getOwner())) {

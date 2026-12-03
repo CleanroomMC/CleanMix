@@ -47,7 +47,16 @@ class SyntheticClassRegistry implements ISyntheticClassRegistry {
      */
     private final Map<String, ISyntheticClassInfo> classes = new HashMap<String, ISyntheticClassInfo>();
 
+    /**
+     * Registrations asked for, counting those of classes already registered
+     */
+    private int requests;
+
     SyntheticClassRegistry() {
+    }
+
+    int requests() {
+        return this.requests;
     }
 
     /* (non-Javadoc)
@@ -66,6 +75,7 @@ class SyntheticClassRegistry implements ISyntheticClassRegistry {
      * Package-private
      */
     void registerSyntheticClass(ISyntheticClassInfo sci) {
+        this.requests++;
         String name = sci.getName();
         ISyntheticClassInfo info = this.classes.get(name);
         if (info != null) {
