@@ -337,8 +337,15 @@ public final class ReferenceMapper implements IReferenceMapper, Serializable {
         for (Map.Entry<String, Map<String, String>> classMappings : mappings.entrySet()) {
             Map<String, String> interned = Maps.newHashMapWithExpectedSize(classMappings.getValue().size());
             for (Map.Entry<String, String> mapping : classMappings.getValue().entrySet()) {
+                String key = mapping.getKey();
                 String value = mapping.getValue();
-                interned.put(interner.apply(mapping.getKey()), value != null ? interner.apply(value) : null);
+
+                // 0.8.0 to 0.11.0 AP appended {,1} to remapped field targets, effectively capping matches
+                if (value != null && key.indexOf('{') < 0 && value.contains("{,1}")) {
+                    value = value.replace("{,1}", "");
+                }
+
+                interned.put(interner.apply(key), value != null ? interner.apply(value) : null);
             }
             classMappings.setValue(interned);
         }
