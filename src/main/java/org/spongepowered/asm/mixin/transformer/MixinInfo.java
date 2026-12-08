@@ -250,6 +250,7 @@ class MixinInfo implements Comparable<MixinInfo>, IMixinInfo {
             this.classNode = classNode;
             this.connect();
             this.classInfo = classInfo != null ? classInfo : ClassInfo.fromClassNode(this.getValidationClassNode());
+            this.readSyntheticInnerClasses();
         }
 
         protected void connect() {
@@ -459,6 +460,20 @@ class MixinInfo implements Comparable<MixinInfo>, IMixinInfo {
             }
         }
 
+        private void readSyntheticInnerClasses() {
+            for (InnerClassNode inner : this.validationClassNode.innerClasses) {
+                if (this.isOwnInnerClass(inner) && (inner.access & Opcodes.ACC_STATIC) != 0
+                        && (inner.access & Opcodes.ACC_SYNTHETIC) != 0) {
+                    this.syntheticInnerClasses.add(inner.name);
+                }
+            }
+        }
+
+        private boolean isOwnInnerClass(InnerClassNode inner) {
+            return (inner.outerName != null && inner.outerName.equals(this.classInfo.getName()))
+                    || inner.name.startsWith(this.validationClassNode.name + "$");
+        }
+
         /**
          * Read inner class definitions for the class and locate any synthetic
          * inner classes so that we can add them to the passthrough set in our
@@ -466,8 +481,7 @@ class MixinInfo implements Comparable<MixinInfo>, IMixinInfo {
          */
         void readInnerClasses() {
             for (InnerClassNode inner : this.validationClassNode.innerClasses) {
-                if ((inner.outerName != null && inner.outerName.equals(this.classInfo.getName()))
-                        || inner.name.startsWith(this.validationClassNode.name + "$")) {
+                if (this.isOwnInnerClass(inner)) {
                     boolean isStatic = (inner.access & Opcodes.ACC_STATIC) != 0;
                     boolean isSynthetic = (inner.access & Opcodes.ACC_SYNTHETIC) != 0;
 

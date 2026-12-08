@@ -57,6 +57,16 @@ class MixinCoprocessorSyntheticInner extends MixinCoprocessor {
         return "syntheticinner";
     }
     
+    /**
+     * Registers at prepare as well as at validation, since output replayed
+     * from an earlier launch can load a synthetic inner class before its mixin
+     * validates.
+     */
+    @Override
+    public void onPrepare(MixinInfo mixin) {
+        this.onInit(mixin);
+    }
+
     @Override
     public void onInit(MixinInfo mixin) {
         for (String innerClass : mixin.getSyntheticInnerClasses()) {
